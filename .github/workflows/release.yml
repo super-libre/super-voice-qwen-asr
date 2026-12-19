@@ -26,6 +26,15 @@ jobs:
           # `features` is passed with `--no-default-features`, so each build
           # carries exactly one backend rather than its own plus the default
           # `flex`.
+          #
+          # Every Linux build links against Ubuntu 22.04's glibc, 2.35, so
+          # every asset starts on the same hosts. A build with an `image` runs
+          # through cross inside it; the rest build natively on a 22.04 runner.
+          # cross's own default images are not an option: since May 2026 they
+          # are Ubuntu 24.04, and std's weak reference to `pidfd_spawnp` picks
+          # up that glibc's version, so a binary that spawns a process at all
+          # demands 2.39 and will not start on 22.04 or Debian 12. macOS
+          # builds natively too: cross has no Apple SDK to offer.
 
           # CPU (x86_64) — the pure-Rust backend, which runs anywhere. Usable
           # for the 0.6B model; expect the 1.7B one to be slow.
@@ -34,7 +43,7 @@ jobs:
               suffix: cpu,
               features: flex,
               image: "",
-              runner: ubuntu-latest,
+              runner: ubuntu-22.04,
             }
 
           # CUDA. Built inside the nvidia/cuda devel image (carries nvcc and
@@ -57,11 +66,13 @@ jobs:
 
           # ROCm. The image has to carry the ROCm version `cubecl-hip-sys`
           # binds — 7.1 as pinned today — so this tag moves with that crate.
+          # Ubuntu 22.04 rather than 24.04, like the CUDA images, for the
+          # glibc above.
           - {
               target: x86_64-unknown-linux-gnu,
               suffix: rocm,
               features: rocm,
-              image: "rocm/dev-ubuntu-24.04:7.1.1",
+              image: "rocm/dev-ubuntu-22.04:7.1.1",
               runner: ubuntu-latest,
             }
 
@@ -71,10 +82,11 @@ jobs:
               suffix: vulkan,
               features: vulkan,
               image: "",
-              runner: ubuntu-latest,
+              runner: ubuntu-22.04,
             }
 
-          # aarch64 Linux, cross-compiled: CPU, and Vulkan for the ARM boards
+          # aarch64 Linux, built natively on GitHub's 22.04 ARM runner for the
+          # same glibc as the x86_64 builds: CPU, and Vulkan for the ARM boards
           # and laptops whose GPU has a Vulkan driver (Mesa's Panfrost, Turnip
           # and Asahi, among others). No CUDA or ROCm on ARM here.
           - {
@@ -82,14 +94,14 @@ jobs:
               suffix: cpu,
               features: flex,
               image: "",
-              runner: ubuntu-latest,
+              runner: ubuntu-22.04-arm,
             }
           - {
               target: aarch64-unknown-linux-gnu,
               suffix: vulkan,
               features: vulkan,
               image: "",
-              runner: ubuntu-latest,
+              runner: ubuntu-22.04-arm,
             }
 
           # macOS, built natively on an Apple Silicon runner with plain cargo:
@@ -140,22 +152,23 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ matrix.target }}-${{ matrix.suffix }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          # The runner is in the key, so a `target/` built inside cross's
+          # container is never restored onto a native runner.
+          key: ${{ matrix.runner }}-${{ matrix.target }}-${{ matrix.suffix }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Install cross
-        if: runner.os == 'Linux'
+        if: matrix.image != ''
         run: cargo install cross --git https://github.com/cross-rs/cross
 
       # The CUDA and ROCm builds run inside their vendor's devel image, which
       # carries the toolkit headers those backends bind against, selected
-      # per-target via cross's image override. The other Linux builds use
-      # cross's default images, and the macOS ones plain cargo against the
-      # runner's Xcode SDK. No GPU is needed at build time and no compute
-      # capability is chosen: CubeCL compiles the kernels on the host that runs
-      # them.
+      # per-target via cross's image override. Everything else builds with
+      # cargo on the runner itself. No GPU is needed at build time and no
+      # compute capability is chosen: CubeCL compiles the kernels on the host
+      # that runs them.
       - name: Build
         run: |
-          if [ "$RUNNER_OS" = macOS ]; then
+          if [ -z "${{ matrix.image }}" ]; then
             build=cargo
           else
             build=cross
@@ -166,8 +179,6 @@ jobs:
             # since cross itself runs there. LLVM is linked statically, so
             # nothing downloaded is needed at runtime.
             export CROSS_CONTAINER_OPTS="-e HOME=/target/cross-home"
-          fi
-          if [ -n "${{ matrix.image }}" ]; then
             export CROSS_TARGET_X86_64_UNKNOWN_LINUX_GNU_IMAGE="${{ matrix.image }}"
           fi
           "$build" build --release --locked --target ${{ matrix.target }} \

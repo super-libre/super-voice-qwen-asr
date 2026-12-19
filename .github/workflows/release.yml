@@ -137,6 +137,24 @@ jobs:
               runner: macos-latest,
             }
 
+          # Windows, built natively with MSVC and plain cargo: Vulkan and the
+          # CPU. Vulkan needs no SDK to build, and the loader ships with every
+          # GPU driver. No CUDA or ROCm build for Windows yet.
+          - {
+              target: x86_64-pc-windows-msvc,
+              suffix: vulkan,
+              features: vulkan,
+              image: "",
+              runner: windows-latest,
+            }
+          - {
+              target: x86_64-pc-windows-msvc,
+              suffix: cpu,
+              features: flex,
+              image: "",
+              runner: windows-latest,
+            }
+
     steps:
       - uses: actions/checkout@v6
 
@@ -167,6 +185,7 @@ jobs:
       # compute capability is chosen: CubeCL compiles the kernels on the host
       # that runs them.
       - name: Build
+        shell: bash
         run: |
           if [ -z "${{ matrix.image }}" ]; then
             build=cargo
@@ -188,10 +207,18 @@ jobs:
       # The binary alone. No kernels ship with it: a GPU build compiles and
       # tunes its own on its first load, which reports that as its
       # `initial_setup` phase.
+      #
+      # A tarball on every platform, since the daemon unpacks only those. The
+      # Windows binary keeps its `.exe`, which the daemon looks for there.
       - name: Create tarball
+        shell: bash
         run: |
+          bin=super-voice-backend-qwen-asr
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin="$bin.exe"
+          fi
           tar -czf "qwen3-asr-${{ matrix.target }}-${{ matrix.suffix }}.tar.gz" \
-            -C "target/${{ matrix.target }}/release" super-voice-backend-qwen-asr
+            -C "target/${{ matrix.target }}/release" "$bin"
           ls -lh qwen3-asr-*.tar.gz
 
       - uses: actions/upload-artifact@v7

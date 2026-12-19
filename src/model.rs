@@ -65,27 +65,43 @@ fn max_new_tokens(samples: usize) -> usize {
     MIN_NEW_TOKENS.max((seconds * NEW_TOKENS_PER_SECOND).ceil() as usize)
 }
 
-/// Lengths of audio, in seconds, the warm-up transcribes on a GPU.
+/// Lengths of audio, in seconds, the warm-up transcribes on a GPU, in the
+/// order it does.
 ///
 /// `CubeCL` compiles and tunes a kernel per shape, and the model buckets its
 /// shapes so that few exist: the encoder runs a power of two of eight-second
 /// windows, the prefill a power of two of prompt positions from 64, and each
 /// decode step a power of two of cache positions from 256 (see
-/// [`crate::qwen3::model`]). These rungs land on every bucket up to sixteen
-/// windows and 2048 positions — a little over two minutes of audio:
+/// [`crate::qwen3::model`]). These rungs land on every bucket up to 32
+/// windows and 4096 positions — a little over four minutes of audio, with a
+/// dictation context of up to [`crate::context::MAX_TOKENS`] in the prompt:
 ///
 /// | audio | windows | prefill | decode window |
 /// | ----: | ------: | ------: | ------------: |
 /// |   1 s |       1 |      64 |           256 |
+/// | 240 s |      32 |    4096 |          4096 |
 /// |   4 s |       1 |     128 |           256 |
 /// |  10 s |       2 |     256 |           256 |
 /// |  20 s |       4 |     512 |           512 |
 /// |  40 s |       8 |    1024 |          1024 |
 /// |  90 s |      16 |    2048 |          2048 |
 ///
+/// A context moves a prompt up a bucket or two, never past the last: it is
+/// cut to 512 tokens, and a minute of audio and the longest context come to
+/// 2048 positions, four minutes and it to 4096. The longest rung runs second,
+/// after the first has shown the model transcribes at all, and the cache it
+/// grows is given back before the rest, which capture their steps over the
+/// cache a transcription then uses (see [`RESERVED_POSITIONS`]). It runs only
+/// on a load that builds the kernels: what it tunes is kept with them, keyed
+/// on this build as the marker that says so is, and a later load would spend
+/// its time and memory on a shape a request reads back on its own.
+///
 /// A longer recording meets a bucket the warm-up did not, and pays for its
 /// kernels once, on its own request.
-const WARM_UP_SECONDS: [f64; 6] = [1.0, 4.0, 10.0, 20.0, 40.0, 90.0];
+const WARM_UP_SECONDS: [f64; 7] = [1.0, LONGEST_WARM_UP_SECONDS, 4.0, 10.0, 20.0, 40.0, 90.0];
+
+/// The longest rung of [`WARM_UP_SECONDS`], whose cache is given back.
+const LONGEST_WARM_UP_SECONDS: f64 = 240.0;
 
 /// The one rung a CPU build warms, which compiles nothing: it only proves the
 /// whole path runs before `ready` says so.
@@ -100,9 +116,11 @@ fn warm_up_ladder() -> &'static [f64] {
     }
 }
 
-/// Transcriptions a warm-up runs: every length, in both prompts.
-fn warm_up_runs() -> u64 {
-    2 * warm_up_ladder().len() as u64
+/// Transcriptions a warm-up runs: every length, in both prompts, but the
+/// longest on a load that does not build the kernels.
+fn warm_up_runs(build: bool) -> u64 {
+    let skipped = usize::from(ON_GPU && !build);
+    2 * (warm_up_ladder().len() - skipped) as u64
 }
 
 /// Tokens each warm-up rung decodes. Enough to replay the captured step, and
@@ -674,7 +692,7 @@ impl QwenAsr {
                 eos: Vec::new(),
                 device_name,
             };
-            model.warm_up(&AtomicU64::new(0))
+            model.warm_up(&AtomicU64::new(0), true)
         });
         device.memory_cleanup();
         if let Err(e) = device.sync() {
@@ -784,14 +802,16 @@ impl QwenAsr {
                 Step::WarmingUp,
                 Measure::Count {
                     done: Arc::clone(&runs),
-                    total: warm_up_runs(),
+                    total: warm_up_runs(false),
                 },
             ),
         };
         let entries = crate::progress::cache_entries();
         tracker.enter(measure.0, measure.1);
-        let warmed = model.warm_up(&runs).map_err(LoadError::Failed);
-        // The warm-up's longest clip, 90 seconds, needs more scratch than most
+        let warmed = model
+            .warm_up(&runs, phase == Phase::InitialSetup)
+            .map_err(LoadError::Failed);
+        // The warm-up's longer clips need more scratch than most
         // requests do, and the pools would keep every page it took for the
         // process: their pages are sized to the key/value cache, 224 MiB, so
         // its peak rounds up to whole pages. Handing the
@@ -839,13 +859,20 @@ impl QwenAsr {
     ///
     /// Counts each run into `runs` as it ends, and returns whether all
     /// [`warm_up_runs`] of them did.
-    fn warm_up(&mut self, runs: &AtomicU64) -> Result<bool> {
+    fn warm_up(&mut self, runs: &AtomicU64, build: bool) -> Result<bool> {
         let ladder = warm_up_ladder();
         let started = std::time::Instant::now();
         if ON_GPU {
             self.model.reserve(RESERVED_POSITIONS);
         }
-        for (rung, &seconds) in ladder.iter().enumerate() {
+        // Whether the next rung is the first over the cache a transcription
+        // uses: the first of all, or the one after the longest when that runs.
+        let mut first_over_cache = !build;
+        for &seconds in ladder {
+            let longest = ON_GPU && (seconds - LONGEST_WARM_UP_SECONDS).abs() < f64::EPSILON;
+            if longest && !build {
+                continue;
+            }
             let samples = warm_up_audio(seconds);
             // Both prompts a request can make: a language to detect and one
             // named. They differ in length, and a fresh machine that warmed
@@ -857,9 +884,10 @@ impl QwenAsr {
                     tokens += 1;
                     tokens <= WARM_UP_TOKENS
                 };
-                // The first clip also compiles the steps that score their
-                // choices, for the first transcription that asks for words.
-                let words = if rung == 0 && ON_GPU && language == Language::Detect {
+                // The first clip over the cache a transcription uses also
+                // compiles the steps that score their choices, for the first
+                // transcription that asks for words.
+                let words = if ON_GPU && first_over_cache && language == Language::Detect {
                     WordsMode::Alternatives
                 } else {
                     WordsMode::None
@@ -877,10 +905,19 @@ impl QwenAsr {
                         anyhow::bail!("the model cannot transcribe: {error}");
                     }
                     log::warn!("the warm-up failed at {seconds}s: {error}");
-                    return Ok(false);
+                    // A card too small for four minutes of audio still warms
+                    // every shorter one.
+                    if !longest {
+                        return Ok(false);
+                    }
                 }
                 runs.fetch_add(1, Ordering::Relaxed);
             }
+            if longest {
+                self.model.release_positions(RESERVED_POSITIONS);
+                self.model.device().memory_cleanup();
+            }
+            first_over_cache = longest;
         }
         log::info!(
             "warmed {} audio lengths up in {:.1?}",
@@ -925,6 +962,15 @@ impl QwenAsr {
             on_preview,
         )
         .map(|(outcome, _)| outcome)
+    }
+
+    /// Hands the pools' free pages back to the driver, once a request is
+    /// done: what a transcription needed beyond the model and its cache
+    /// stays free between requests, and a pool keeps every page it took
+    /// until told otherwise. It takes a few milliseconds, and the next
+    /// request takes the pages again.
+    pub fn release_memory(&self) {
+        self.model.device().memory_cleanup();
     }
 
     /// The `scorer` id the words of this model carry: the weights it runs,

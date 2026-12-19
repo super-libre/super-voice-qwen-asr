@@ -540,14 +540,16 @@ fn run_transcription(
     // Whether anyone still reads the previews: read by one callback and
     // written by the other.
     let listening = std::cell::Cell::new(true);
-    let (outcome, words) = model.transcribe_with_words(
+    let transcribed = model.transcribe_with_words(
         &samples,
         language,
         &context,
         words,
         || listening.get() && !state.cancelled.load(Ordering::SeqCst),
         |text| listening.set(on_preview(text)),
-    )?;
+    );
+    model.release_memory();
+    let (outcome, words) = transcribed?;
     #[allow(clippy::cast_precision_loss)]
     let seconds = samples.len() as f64 / f64::from(crate::qwen3::audio::SAMPLE_RATE);
     log::info!(

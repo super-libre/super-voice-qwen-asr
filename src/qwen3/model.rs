@@ -860,6 +860,17 @@ impl Qwen3Asr {
         self.ensure_capacity(positions);
     }
 
+    /// Gives back a decode cache grown past `positions`, holding one of that
+    /// many again, and every step captured over it: what the warm-up's
+    /// longest clip grows the cache to is more than a transcription usually
+    /// needs, and the next transcription that does grows it again.
+    pub fn release_positions(&mut self, positions: usize) {
+        if self.decode_capacity().is_some_and(|c| c > positions) {
+            self.decoder = None;
+            self.ensure_capacity(positions);
+        }
+    }
+
     /// The positions the decode's cache holds, once a transcription or
     /// [`Self::reserve`] has made one.
     pub fn decode_capacity(&self) -> Option<usize> {

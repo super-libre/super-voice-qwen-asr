@@ -121,6 +121,18 @@
     target = "x86_64-apple-darwin"
     accel = "cpu"
 
+# Windows. No CUDA or ROCm build for it yet: a GPU runs the Vulkan one.
+[[assets.subprocess]]
+    file = "qwen3-asr-x86_64-pc-windows-msvc-vulkan.tar.gz"
+    target = "x86_64-pc-windows-msvc"
+    accel = "vulkan"
+    vulkan_api = "1.2"
+
+[[assets.subprocess]]
+    file = "qwen3-asr-x86_64-pc-windows-msvc-cpu.tar.gz"
+    target = "x86_64-pc-windows-msvc"
+    accel = "cpu"
+
 [[models]]
     name = "qwen3-asr-0.6b"
     # The user's dictation context, as `x-voice-prompt` and `x-voice-vocabulary`

@@ -27,6 +27,8 @@
 pub mod audio;
 pub mod config;
 pub mod encoder;
+pub mod gguf;
+pub mod kquant;
 pub mod model;
 #[cfg(test)]
 mod parity;
@@ -35,11 +37,145 @@ pub mod transformer;
 use burn::nn::{LinearConfig, LinearLayout};
 use burn::prelude::*;
 use burn::tensor::{DType, TensorData, bf16, f16};
-use burn_store::burn_pack::Tensor as PackTensor;
+use burn_kquant::BlockKind;
+use burn_kquant::loader::{Mix, Placement, Role, layer_role};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use burn_store::{ApplyResult, ModuleAdapter, ModuleContext, PyTorchToBurnAdapter, bridge};
+use burn_store::{
+    ApplyResult, ModuleAdapter, ModuleContext, PyTorchToBurnAdapter, StoreTensor, bridge,
+};
+
+/// The kernels the decoder runs where it has a choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kernels {
+    /// The fused ones, wherever the device and the weights allow them: the
+    /// query and key, and the gate and up, projections as one matrix each; the
+    /// down projection with the `SiLU` and product in its matvec; the hidden
+    /// norms as `burn_kquant::rms_norm`; and the head norms with their
+    /// rotation as `burn_kquant::norm_rope`.
+    Fused,
+    /// The composed operations those replace: separate projections, the
+    /// `SiLU` and product before the down projection, Burn's `RmsNorm` for the
+    /// hidden norms, and the head norms (`burn_kquant::rms_norm`) then the
+    /// rotation (`rotary_encoding`). Only tests build it, to hold the fused
+    /// kernels to what they replace.
+    #[cfg(test)]
+    Composed,
+}
+
+impl Kernels {
+    /// Whether these are [`Kernels::Composed`]: never outside tests.
+    pub(crate) fn composed(self) -> bool {
+        match self {
+            Kernels::Fused => false,
+            #[cfg(test)]
+            Kernels::Composed => true,
+        }
+    }
+}
+
+/// Which of the text decoder's matrices a load keeps as `Q4_K` and `Q6_K` blocks:
+/// its layers' projections, and its output head. The audio tower, the token
+/// embedding and the decoder's norms stay dense: the tower runs once a clip,
+/// like a prefill, compute-bound, and a step reads one row of the embedding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Precision {
+    pub decoder: Mix,
+    pub head: Mix,
+}
+
+impl Precision {
+    /// Every weight dense.
+    pub const DENSE: Self = Self {
+        decoder: Mix::Dense,
+        head: Mix::Dense,
+    };
+
+    /// llama.cpp's `Q4_K_M` for the layers, `Q6_K` for the head.
+    pub const DEFAULT: Self = Self {
+        decoder: Mix::Q4KM,
+        head: Mix::Q6K,
+    };
+
+    /// What `QWEN_ASR_WEIGHTS` says: `dense`, nothing or `blocks` for the
+    /// default, a mix for the layers (`q4km`, `q4km+`, `q4k`, `q6k`), or parts
+    /// named `decoder=…,head=…`, the parts left out keeping the default's.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        match spec.trim() {
+            "" | "blocks" | "default" => return Ok(Self::DEFAULT),
+            "dense" => return Ok(Self::DENSE),
+            _ => {}
+        }
+        let mut precision = Self::DEFAULT;
+        for part in spec.split(',') {
+            let (name, mix) = part.split_once('=').unwrap_or(("decoder", part));
+            let mix = Mix::parse(mix).ok_or_else(|| format!("unknown mix {mix:?}"))?;
+            match name.trim() {
+                "decoder" => precision.decoder = mix,
+                "head" => precision.head = mix,
+                other => return Err(format!("unknown part {other:?}")),
+            }
+        }
+        Ok(precision)
+    }
+
+    /// The precision a load on `device` uses: [`Self::parse`] of
+    /// `QWEN_ASR_WEIGHTS` on a GPU, where `burn-kquant`'s kernels run, and
+    /// every weight dense on the CPU.
+    ///
+    /// # Errors
+    /// If `QWEN_ASR_WEIGHTS` names no precision.
+    pub fn for_device(device: &Device) -> Result<Self, String> {
+        if !burn_kquant::available(device) {
+            return Ok(Self::DENSE);
+        }
+        let spec = std::env::var("QWEN_ASR_WEIGHTS").unwrap_or_default();
+        Self::parse(&spec).map_err(|err| format!("QWEN_ASR_WEIGHTS: {err}"))
+    }
+
+    /// Whether any matrix is blocks.
+    pub fn any_blocks(self) -> bool {
+        self != Self::DENSE
+    }
+
+    /// The precision as the block cache's name and the logs give it.
+    pub fn tag(self) -> String {
+        format!("decoder={},head={}", self.decoder, self.head)
+    }
+
+    /// The weights part of the confidence `scorer` id the contract asks for
+    /// (`<weights>.<recipe>`, `[a-z0-9_.-]`): `q4km` for the default, the
+    /// compute dtype when every weight is dense. A 4-bit decoder's softmax is
+    /// not the dense one's, so scores from each need their own calibration.
+    pub fn scorer_weights(self, dtype: DType) -> String {
+        if self == Self::DENSE {
+            return format!("{dtype:?}").to_lowercase();
+        }
+        let name = |mix: Mix| mix.to_string().replace('+', "p");
+        let mut weights = name(self.decoder);
+        if self.head != Mix::Q6K {
+            weights.push_str("-head");
+            weights.push_str(&name(self.head));
+        }
+        weights
+    }
+
+    /// The kind the checkpoint's tensor `name` is kept as, of a decoder of
+    /// `layers` layers, `None` for dense.
+    pub fn kind(self, name: &str, layers: usize) -> Option<BlockKind> {
+        if name == model::HEAD {
+            return self.head.kind(Role::Head, 0, 1);
+        }
+        let (layer, role) = layer_role(name, model::LAYERS)?;
+        self.decoder.kind(role, layer, layers)
+    }
+
+    /// [`Self::kind`] as the loader takes it.
+    pub fn placement(self, layers: usize) -> Placement {
+        Box::new(move |name| self.kind(name, layers))
+    }
+}
 
 /// Intermediate outputs, recorded by name for the layer-by-layer comparison
 /// with the reference (see `parity`).
@@ -166,10 +302,14 @@ fn is_flex(_: &Device) -> bool {
 pub(crate) struct ReadCounter(pub Arc<AtomicU64>);
 
 impl ModuleAdapter for ReadCounter {
-    fn adapt(&self, tensor: PackTensor, _ctx: ModuleContext<'_>) -> PackTensor {
+    fn adapt(&self, tensor: StoreTensor, _ctx: ModuleContext<'_>) -> StoreTensor {
         let read = Arc::clone(&self.0);
         let bytes = tensor.byte_len() as u64;
-        let (name, dtype, shape) = (tensor.name.clone(), tensor.dtype, tensor.shape.clone());
+        let (name, dtype, shape) = (
+            tensor.name().to_string(),
+            tensor.dtype(),
+            tensor.shape().into(),
+        );
         bridge::map_data(tensor, name, dtype, shape, move |data| {
             read.fetch_add(bytes, Ordering::Relaxed);
             data
@@ -198,11 +338,11 @@ pub(crate) struct HalfCast {
 }
 
 impl ModuleAdapter for HalfCast {
-    fn adapt(&self, tensor: PackTensor, _ctx: ModuleContext<'_>) -> PackTensor {
-        if self.target != DType::F16 || tensor.dtype != DType::BF16 {
+    fn adapt(&self, tensor: StoreTensor, _ctx: ModuleContext<'_>) -> StoreTensor {
+        if self.target != DType::F16 || tensor.dtype() != DType::BF16 {
             return tensor;
         }
-        let (name, shape) = (tensor.name.clone(), tensor.shape.clone());
+        let (name, shape) = (tensor.name().to_string(), tensor.shape().into());
         bridge::map_data(tensor, name, DType::F16, shape, |data| bf16_to_f16(&data))
     }
 
@@ -264,7 +404,7 @@ impl CheckpointAdapter {
 }
 
 impl ModuleAdapter for CheckpointAdapter {
-    fn adapt(&self, mut tensor: PackTensor, ctx: ModuleContext<'_>) -> PackTensor {
+    fn adapt(&self, mut tensor: StoreTensor, ctx: ModuleContext<'_>) -> StoreTensor {
         if self.transpose {
             return PyTorchToBurnAdapter.adapt(tensor, ctx);
         }
@@ -274,14 +414,15 @@ impl ModuleAdapter for CheckpointAdapter {
         if !Self::is_normalization_layer(module_type) {
             return tensor;
         }
-        let start = tensor.name.rfind('.').map_or(0, |dot| dot + 1);
-        let renamed = match &tensor.name[start..] {
+        let name = tensor.name();
+        let start = name.rfind('.').map_or(0, |dot| dot + 1);
+        let renamed = match &name[start..] {
             "weight" => "gamma",
             "bias" => "beta",
             _ => return tensor,
         };
-        tensor.name.truncate(start);
-        tensor.name.push_str(renamed);
+        let renamed = format!("{}{renamed}", &name[..start]);
+        tensor.set_name(renamed);
         tensor
     }
 
@@ -376,6 +517,18 @@ mod tests {
         };
         let burns = data.clone().convert_dtype(DType::F16);
         assert_eq!(bits(&bf16_to_f16(&data)), bits(&burns));
+    }
+
+    /// A spec names the weights a load keeps, and the scorer id says them in
+    /// lowercase, `+` spelled `p`, the head only when it is not the default.
+    #[test]
+    fn a_precision_parses_and_names_its_scorer() {
+        let scorer = |spec: &str| Precision::parse(spec).unwrap().scorer_weights(DType::F16);
+        assert_eq!(scorer(""), "q4km");
+        assert_eq!(scorer("dense"), "f16");
+        assert_eq!(scorer("q4km+"), "q4kmp");
+        assert_eq!(scorer("decoder=q4km,head=q4km"), "q4km-headq4km");
+        assert!(Precision::parse("q3").is_err());
     }
 
     /// The store asks for a norm's `gamma` and `beta`; the checkpoint has

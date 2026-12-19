@@ -5,7 +5,9 @@
 # Every file below is fetched by the daemon before the first `POST /v1/load`:
 # the backend runs with `PrivateNetwork=yes` and a read-only backend directory,
 # so it can neither download nor write a weight itself. Only the selected
-# model's files are fetched.
+# model's files are fetched. Each is pinned to a revision of its repository
+# and to its sha256, so an edit upstream cannot change what a version of this
+# backend downloads.
 
 [backend]
     # The id names the install directory. An install under the old id,
@@ -17,7 +19,7 @@
     # selected model is named by it.
     source = "github.com/super-libre/super-stt-qwen"
     name = "Qwen ASR"
-    version = "0.1.3"
+    version = "0.2.0"
     kind = "subprocess"
     entrypoint = "super-voice-backend-qwen-asr"
     contract = "v4"
@@ -161,10 +163,13 @@
         "ro",
     ]
     supported_devices = ["cpu", "gpu"]
-    # 1.9 GB of bf16 weights, plus the key/value cache and the kernels'
-    # scratch. Deliberately conservative: the daemon uses this to decide
-    # whether a GPU can hold the model at all.
-    estimated_vram_bytes = 2500000000
+    # On a GPU the weights take 1.1 GB (the decoder as Q4_K/Q6_K blocks, the
+    # embedding and the audio tower in f16), the key/value cache 0.23 GB, and
+    # transcribing from the GGUF files peaked at 2.16 GiB on an AMD BC-250
+    # (Vulkan), 1.56 GiB idle. Deliberately
+    # conservative: the daemon uses this to decide whether a GPU can hold the
+    # model at all.
+    estimated_vram_bytes = 3000000000
     processing_interval_ms = 1000
     prepare_files = [
         "models/qwen3-asr-0.6b/config.json",
@@ -173,13 +178,27 @@
         "models/qwen3-asr-0.6b/merges.txt",
     ]
     files = [
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/main/config.json", destination = "models/qwen3-asr-0.6b/config.json", sha256 = "76d3ae4601ce939830b2517f4a6cadb86cc51316c3900af6b020b051c21a478c" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/main/generation_config.json", destination = "models/qwen3-asr-0.6b/generation_config.json", sha256 = "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/main/tokenizer_config.json", destination = "models/qwen3-asr-0.6b/tokenizer_config.json", sha256 = "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/main/vocab.json", destination = "models/qwen3-asr-0.6b/vocab.json", sha256 = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/main/merges.txt", destination = "models/qwen3-asr-0.6b/merges.txt", sha256 = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/main/model.safetensors", destination = "models/qwen3-asr-0.6b/model.safetensors", sha256 = "79d6cbd4c98c7bbffe9db2edac07f56cd6637d0d5944b27f6c2b8353840323ea" },
+        { url = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/5eb144179a02acc5e5ba31e748d22b0cf3e303b0/config.json", destination = "models/qwen3-asr-0.6b/config.json", sha256 = "76d3ae4601ce939830b2517f4a6cadb86cc51316c3900af6b020b051c21a478c" },
+        { url = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/5eb144179a02acc5e5ba31e748d22b0cf3e303b0/generation_config.json", destination = "models/qwen3-asr-0.6b/generation_config.json", sha256 = "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c" },
+        { url = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/5eb144179a02acc5e5ba31e748d22b0cf3e303b0/tokenizer_config.json", destination = "models/qwen3-asr-0.6b/tokenizer_config.json", sha256 = "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c" },
+        { url = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/5eb144179a02acc5e5ba31e748d22b0cf3e303b0/vocab.json", destination = "models/qwen3-asr-0.6b/vocab.json", sha256 = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910" },
+        { url = "https://huggingface.co/Qwen/Qwen3-ASR-0.6B/resolve/5eb144179a02acc5e5ba31e748d22b0cf3e303b0/merges.txt", destination = "models/qwen3-asr-0.6b/merges.txt", sha256 = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5" },
+        # The weights, as llama.cpp's GGUF files (see src/qwen3/gguf.rs). The
+        # text decoder is mradermacher's Q4_K_M made with an importance matrix
+        # (i1): Q4_K with Q6_K where llama.cpp's mix puts it, the placement
+        # this backend's own Q4_K_M has. The audio tower is ggml-org's mmproj,
+        # a BF16 copy of the checkpoint's. A GPU keeps the decoder's blocks;
+        # the CPU build dequantizes them as it reads them. 0.86 GB, against
+        # 1.9 GB of bf16 safetensors.
+        { url = "https://huggingface.co/mradermacher/Qwen3-ASR-0.6B-i1-GGUF/resolve/8a4110b5c897a1c45fdc5b565e216e2b5ec04558/Qwen3-ASR-0.6B.i1-Q4_K_M.gguf", destination = "models/qwen3-asr-0.6b/Qwen3-ASR-0.6B.i1-Q4_K_M.gguf", sha256 = "83d460ccb335673a81baf66beb9e41d313ea062be442c17de0c10ee07610e0b6" },
+        { url = "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/b98bf4381df3b400b929dcaff0dc83b6dafe221b/mmproj-Qwen3-ASR-0.6B-BF16.gguf", destination = "models/qwen3-asr-0.6b/mmproj-Qwen3-ASR-0.6B-BF16.gguf", sha256 = "64b9f36d7696ef6bab23c57350b96eaf076b0bfac10e1d431c160f5e0be66407" },
     ]
+    # Per-word confidence (`options.words`): each word scored by its least
+    # likely token under the decoder's softmax, computed on the device as it
+    # decodes, and its alternatives the likeliest other tokens where the word
+    # began. No calibration curve yet, so the daemon passes the raw scores on.
+    [models.word_confidence]
+        reports = "alternatives"
 
 [[models]]
     name = "qwen3-asr-1.7b"
@@ -219,8 +238,10 @@
         "ro",
     ]
     supported_devices = ["cpu", "gpu"]
-    # 4.7 GB of bf16 weights, with the same headroom.
-    estimated_vram_bytes = 6000000000
+    # The weights take 2.4 GB on a GPU, the key/value cache 0.23 GB, and
+    # transcribing from the GGUF files peaked at 3.38 GiB on the first load and
+    # 3.01 GiB with the kernels cached, with the same headroom.
+    estimated_vram_bytes = 5000000000
     processing_interval_ms = 1500
     prepare_files = [
         "models/qwen3-asr-1.7b/config.json",
@@ -229,12 +250,18 @@
         "models/qwen3-asr-1.7b/merges.txt",
     ]
     files = [
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/main/config.json", destination = "models/qwen3-asr-1.7b/config.json", sha256 = "2e74a751548b8ad7d7526d29365ad8144c345d8b412b1152d25dc6698452712f" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/main/generation_config.json", destination = "models/qwen3-asr-1.7b/generation_config.json", sha256 = "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/main/tokenizer_config.json", destination = "models/qwen3-asr-1.7b/tokenizer_config.json", sha256 = "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/main/vocab.json", destination = "models/qwen3-asr-1.7b/vocab.json", sha256 = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/main/merges.txt", destination = "models/qwen3-asr-1.7b/merges.txt", sha256 = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/main/model.safetensors.index.json", destination = "models/qwen3-asr-1.7b/model.safetensors.index.json", sha256 = "f994739fe38e5210b9e3e8ce6c6307315e2ceac3cb630e7b7414d69dce520f60" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/main/model-00001-of-00002.safetensors", destination = "models/qwen3-asr-1.7b/model-00001-of-00002.safetensors", sha256 = "a4cd1f1a04d90b757dc7f7dd26254e69a013b19e80efe590a83c6a3bde8608d6" },
-        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/main/model-00002-of-00002.safetensors", destination = "models/qwen3-asr-1.7b/model-00002-of-00002.safetensors", sha256 = "6e0b9d9e09e2e0238e7ef3cc8a484ab387e91b90f1900bedf88bc92d7929ccfc" },
+        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5/config.json", destination = "models/qwen3-asr-1.7b/config.json", sha256 = "2e74a751548b8ad7d7526d29365ad8144c345d8b412b1152d25dc6698452712f" },
+        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5/generation_config.json", destination = "models/qwen3-asr-1.7b/generation_config.json", sha256 = "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c" },
+        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5/tokenizer_config.json", destination = "models/qwen3-asr-1.7b/tokenizer_config.json", sha256 = "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c" },
+        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5/vocab.json", destination = "models/qwen3-asr-1.7b/vocab.json", sha256 = "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910" },
+        { url = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5/merges.txt", destination = "models/qwen3-asr-1.7b/merges.txt", sha256 = "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5" },
+        # As for 0.6B: 1.92 GB, against 4.7 GB of bf16 safetensors.
+        { url = "https://huggingface.co/mradermacher/Qwen3-ASR-1.7B-i1-GGUF/resolve/09b568e69e0b2b709cc1417a8b0518438fe2d3c5/Qwen3-ASR-1.7B.i1-Q4_K_M.gguf", destination = "models/qwen3-asr-1.7b/Qwen3-ASR-1.7B.i1-Q4_K_M.gguf", sha256 = "0022bc515f9558cd59c8b0625e88c90dbaeeace0217490f0cb4aa43950888bc7" },
+        { url = "https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/3b2c29585c2180452ccb14d3b6b58127f352400d/mmproj-Qwen3-ASR-1.7B-BF16.gguf", destination = "models/qwen3-asr-1.7b/mmproj-Qwen3-ASR-1.7B-BF16.gguf", sha256 = "bcce9cc8214aa8b853e379df109f9c809d65857e2f20e26603d600a89f0e0ec2" },
     ]
+    # Per-word confidence (`options.words`): each word scored by its least
+    # likely token under the decoder's softmax, computed on the device as it
+    # decodes, and its alternatives the likeliest other tokens where the word
+    # began. No calibration curve yet, so the daemon passes the raw scores on.
+    [models.word_confidence]
+        reports = "alternatives"

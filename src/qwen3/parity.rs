@@ -187,6 +187,8 @@ fn layers_match_the_reference() {
         dtype,
         &device,
         &Arc::default(),
+        crate::qwen3::Precision::for_device(&device).expect("QWEN_ASR_WEIGHTS"),
+        None,
     )
     .expect("loading the weights");
     model.set_full_attention(full_attention);

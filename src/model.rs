@@ -29,9 +29,11 @@ use crate::audio;
 use crate::lang::Language;
 use crate::progress::{Finish, Measure, Phase, Report, Step, Tracker};
 use crate::prompt;
+use crate::qwen3::Precision;
 use crate::qwen3::audio::{MelFilters, SAMPLE_RATE, frame_count, log_mel_spectrogram};
 use crate::qwen3::config::{Config, GenerationConfig};
-use crate::qwen3::model::{Prompt, Qwen3Asr};
+use crate::qwen3::model::{Prompt, Qwen3Asr, Scoring};
+use crate::words::{self, Scored, Word, WordsMode};
 
 /// The models `backend.toml` declares, by wire name. A load naming another is
 /// `400 invalid_model`, and a test holds this list to the manifest's.
@@ -63,27 +65,43 @@ fn max_new_tokens(samples: usize) -> usize {
     MIN_NEW_TOKENS.max((seconds * NEW_TOKENS_PER_SECOND).ceil() as usize)
 }
 
-/// Lengths of audio, in seconds, the warm-up transcribes on a GPU.
+/// Lengths of audio, in seconds, the warm-up transcribes on a GPU, in the
+/// order it does.
 ///
 /// `CubeCL` compiles and tunes a kernel per shape, and the model buckets its
 /// shapes so that few exist: the encoder runs a power of two of eight-second
 /// windows, the prefill a power of two of prompt positions from 64, and each
 /// decode step a power of two of cache positions from 256 (see
-/// [`crate::qwen3::model`]). These rungs land on every bucket up to sixteen
-/// windows and 2048 positions — a little over two minutes of audio:
+/// [`crate::qwen3::model`]). These rungs land on every bucket up to 32
+/// windows and 4096 positions — a little over four minutes of audio, with a
+/// dictation context of up to [`crate::context::MAX_TOKENS`] in the prompt:
 ///
 /// | audio | windows | prefill | decode window |
 /// | ----: | ------: | ------: | ------------: |
 /// |   1 s |       1 |      64 |           256 |
+/// | 240 s |      32 |    4096 |          4096 |
 /// |   4 s |       1 |     128 |           256 |
 /// |  10 s |       2 |     256 |           256 |
 /// |  20 s |       4 |     512 |           512 |
 /// |  40 s |       8 |    1024 |          1024 |
 /// |  90 s |      16 |    2048 |          2048 |
 ///
+/// A context moves a prompt up a bucket or two, never past the last: it is
+/// cut to 512 tokens, and a minute of audio and the longest context come to
+/// 2048 positions, four minutes and it to 4096. The longest rung runs second,
+/// after the first has shown the model transcribes at all, and the cache it
+/// grows is given back before the rest, which capture their steps over the
+/// cache a transcription then uses (see [`RESERVED_POSITIONS`]). It runs only
+/// on a load that builds the kernels: what it tunes is kept with them, keyed
+/// on this build as the marker that says so is, and a later load would spend
+/// its time and memory on a shape a request reads back on its own.
+///
 /// A longer recording meets a bucket the warm-up did not, and pays for its
 /// kernels once, on its own request.
-const WARM_UP_SECONDS: [f64; 6] = [1.0, 4.0, 10.0, 20.0, 40.0, 90.0];
+const WARM_UP_SECONDS: [f64; 7] = [1.0, LONGEST_WARM_UP_SECONDS, 4.0, 10.0, 20.0, 40.0, 90.0];
+
+/// The longest rung of [`WARM_UP_SECONDS`], whose cache is given back.
+const LONGEST_WARM_UP_SECONDS: f64 = 240.0;
 
 /// The one rung a CPU build warms, which compiles nothing: it only proves the
 /// whole path runs before `ready` says so.
@@ -98,14 +116,21 @@ fn warm_up_ladder() -> &'static [f64] {
     }
 }
 
-/// Transcriptions a warm-up runs: every length, in both prompts.
-fn warm_up_runs() -> u64 {
-    2 * warm_up_ladder().len() as u64
+/// Transcriptions a warm-up runs: every length, in both prompts, but the
+/// longest on a load that does not build the kernels.
+fn warm_up_runs(build: bool) -> u64 {
+    let skipped = usize::from(ON_GPU && !build);
+    2 * (warm_up_ladder().len() - skipped) as u64
 }
 
 /// Tokens each warm-up rung decodes. Enough to replay the captured step, and
 /// no more: the step's shape does not change from one token to the next.
 const WARM_UP_TOKENS: usize = 4;
+
+/// The positions the warm-up sizes the decode's cache for, up front: what
+/// its longest clip reaches, so that it captures every step over the cache
+/// a transcription then uses, and none is captured again.
+const RESERVED_POSITIONS: usize = 2048;
 
 /// Encoder and decoder layers [`QwenAsr::build_kernels`] keeps: two, so that
 /// what runs between one layer and the next is built too.
@@ -243,10 +268,7 @@ pub fn select_device(requested: Option<&str>) -> (Device, &'static str) {
         not(feature = "vulkan"),
         feature = "metal"
     ))]
-    return (
-        Device::metal(burn::prelude::DeviceKind::DefaultDevice),
-        BUILT_FOR,
-    );
+    return (Device::metal(), BUILT_FOR);
     #[cfg(all(
         not(feature = "cuda"),
         not(feature = "rocm"),
@@ -387,8 +409,7 @@ fn mark_warm(marker: Option<&Path>) {
 /// Must run before the first device is created, because the configuration is
 /// frozen the first time anything reads it.
 pub fn configure_kernel_cache(cache_dir: &Path) {
-    use burn::cubecl::config::cache::CacheConfig;
-    use burn::cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
+    use burn::cubecl::config::{CacheConfig, CubeClRuntimeConfig, RuntimeConfig};
 
     let mut config = CubeClRuntimeConfig::from_current_dir().override_from_env();
     config.compilation.cache = true;
@@ -481,7 +502,40 @@ fn model_file(model_dir: &Path, relative: &str) -> Result<PathBuf> {
 
 /// The safetensors files of a checkpoint: `model.safetensors`, or the shards
 /// its `model.safetensors.index.json` names.
+///
+/// `QWEN_ASR_GGUF`, comma-separated paths, names llama.cpp GGUF files to load
+/// instead: a `Q4_K_M` text model and its `mmproj` (see `qwen3::gguf`). So does
+/// a model directory holding `*.gguf` files.
 fn weight_files(model_dir: &Path) -> Result<Vec<PathBuf>> {
+    if let Ok(spec) = std::env::var("QWEN_ASR_GGUF")
+        && !spec.trim().is_empty()
+    {
+        return spec
+            .split(',')
+            .map(|p| {
+                let path = PathBuf::from(p.trim());
+                if path.is_file() {
+                    Ok(path)
+                } else {
+                    bail!("QWEN_ASR_GGUF names {}, which is no file", path.display())
+                }
+            })
+            .collect();
+    }
+    let mut ggufs: Vec<PathBuf> = std::fs::read_dir(model_dir).map_or_else(
+        |_| Vec::new(),
+        |entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+                .collect()
+        },
+    );
+    if !ggufs.is_empty() {
+        ggufs.sort();
+        return Ok(ggufs);
+    }
     let single = model_dir.join("model.safetensors");
     if single.is_file() {
         return Ok(vec![single]);
@@ -623,13 +677,19 @@ impl QwenAsr {
                 Measure::cache_entries(expected_cache_entries(model_name)),
             );
             let mut model = Self {
-                model: Qwen3Asr::zeroed(&config, dtype, &device).map_err(|e| anyhow!(e))?,
+                model: Qwen3Asr::zeroed(
+                    &config,
+                    dtype,
+                    Precision::for_device(&device).map_err(|e| anyhow!(e))?,
+                    &device,
+                )
+                .map_err(|e| anyhow!(e))?,
                 tokenizer,
                 filters: MelFilters::slaney(config.thinker_config.audio_config.num_mel_bins),
                 eos: Vec::new(),
                 device_name,
             };
-            model.warm_up(&AtomicU64::new(0))
+            model.warm_up(&AtomicU64::new(0), true)
         });
         device.memory_cleanup();
         if let Err(e) = device.sync() {
@@ -690,8 +750,10 @@ impl QwenAsr {
         .map_err(LoadError::DeviceUnavailable)?;
 
         let dtype = compute_dtype(&device);
+        let precision = Precision::for_device(&device).map_err(|e| anyhow!(e))?;
         log::info!(
-            "loading {model_name} on {device_name} ({dtype:?}) from {}",
+            "loading {model_name} on {device_name} ({dtype:?}, decoder {}) from {}",
+            precision.tag(),
             dir.display()
         );
         let started = std::time::Instant::now();
@@ -708,8 +770,16 @@ impl QwenAsr {
                 total,
             },
         );
-        let model = Qwen3Asr::load(&config, &weights, dtype, &device, &read)
-            .map_err(|e| anyhow!("building the model from {}: {e}", dir.display()))?;
+        let model = Qwen3Asr::load(
+            &config,
+            &weights,
+            dtype,
+            &device,
+            &read,
+            precision,
+            CACHE_DIR.get().map(PathBuf::as_path),
+        )
+        .map_err(|e| anyhow!("building the model from {}: {e}", dir.display()))?;
         log::info!("mapped the weights in {:.1?}", started.elapsed());
 
         let mut model = Self {
@@ -729,13 +799,22 @@ impl QwenAsr {
                 Step::WarmingUp,
                 Measure::Count {
                     done: Arc::clone(&runs),
-                    total: warm_up_runs(),
+                    total: warm_up_runs(false),
                 },
             ),
         };
         let entries = crate::progress::cache_entries();
         tracker.enter(measure.0, measure.1);
-        let warmed = model.warm_up(&runs).map_err(LoadError::Failed);
+        let warmed = model
+            .warm_up(&runs, phase == Phase::InitialSetup)
+            .map_err(LoadError::Failed);
+        // The warm-up's longer clips need more scratch than most
+        // requests do, and the pools would keep every page it took for the
+        // process: their pages are sized to the key/value cache, 224 MiB, so
+        // its peak rounds up to whole pages. Handing the
+        // free ones back leaves 0.2 to 0.45 GiB less held after a load, and a
+        // longer request takes them again.
+        model.model.device().memory_cleanup();
         // What `expected_cache_entries` is calibrated against, on a cold load.
         log::info!(
             "the warm-up wrote {} kernel-cache entries",
@@ -777,10 +856,20 @@ impl QwenAsr {
     ///
     /// Counts each run into `runs` as it ends, and returns whether all
     /// [`warm_up_runs`] of them did.
-    fn warm_up(&mut self, runs: &AtomicU64) -> Result<bool> {
+    fn warm_up(&mut self, runs: &AtomicU64, build: bool) -> Result<bool> {
         let ladder = warm_up_ladder();
         let started = std::time::Instant::now();
+        if ON_GPU {
+            self.model.reserve(RESERVED_POSITIONS);
+        }
+        // Whether the next rung is the first over the cache a transcription
+        // uses: the first of all, or the one after the longest when that runs.
+        let mut first_over_cache = !build;
         for &seconds in ladder {
+            let longest = ON_GPU && (seconds - LONGEST_WARM_UP_SECONDS).abs() < f64::EPSILON;
+            if longest && !build {
+                continue;
+            }
             let samples = warm_up_audio(seconds);
             // Both prompts a request can make: a language to detect and one
             // named. They differ in length, and a fresh machine that warmed
@@ -792,8 +881,17 @@ impl QwenAsr {
                     tokens += 1;
                     tokens <= WARM_UP_TOKENS
                 };
-                let result =
-                    catching(|| self.transcribe(&samples, language, "", keep_going, |_| {}));
+                // The first clip over the cache a transcription uses also
+                // compiles the steps that score their choices, for the first
+                // transcription that asks for words.
+                let words = if ON_GPU && first_over_cache && language == Language::Detect {
+                    WordsMode::Alternatives
+                } else {
+                    WordsMode::None
+                };
+                let result = catching(|| {
+                    self.transcribe_with_words(&samples, language, "", words, keep_going, |_| {})
+                });
                 let error = match result {
                     Ok(Ok(_)) => None,
                     Ok(Err(e)) => Some(format!("{e:#}")),
@@ -804,10 +902,19 @@ impl QwenAsr {
                         anyhow::bail!("the model cannot transcribe: {error}");
                     }
                     log::warn!("the warm-up failed at {seconds}s: {error}");
-                    return Ok(false);
+                    // A card too small for four minutes of audio still warms
+                    // every shorter one.
+                    if !longest {
+                        return Ok(false);
+                    }
                 }
                 runs.fetch_add(1, Ordering::Relaxed);
             }
+            if longest {
+                self.model.release_positions(RESERVED_POSITIONS);
+                self.model.device().memory_cleanup();
+            }
+            first_over_cache = longest;
         }
         log::info!(
             "warmed {} audio lengths up in {:.1?}",
@@ -829,7 +936,50 @@ impl QwenAsr {
     }
 
     /// Transcribe `samples`, mono 16 kHz in `[-1, 1]` (see
-    /// [`crate::audio::normalize`]).
+    /// [`crate::audio::normalize`]), without words: see
+    /// [`Self::transcribe_with_words`].
+    ///
+    /// # Errors
+    /// If the prompt cannot be tokenized.
+    #[cfg(test)]
+    pub fn transcribe(
+        &mut self,
+        samples: &[f32],
+        language: Language,
+        context: &str,
+        should_continue: impl FnMut() -> bool,
+        on_preview: impl FnMut(&str),
+    ) -> Result<Outcome> {
+        self.transcribe_with_words(
+            samples,
+            language,
+            context,
+            WordsMode::None,
+            should_continue,
+            on_preview,
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    /// Hands the pools' free pages back to the driver, once a request is
+    /// done: what a transcription needed beyond the model and its cache
+    /// stays free between requests, and a pool keeps every page it took
+    /// until told otherwise. It takes a few milliseconds, and the next
+    /// request takes the pages again.
+    pub fn release_memory(&self) {
+        self.model.device().memory_cleanup();
+    }
+
+    /// The `scorer` id the words of this model carry: the weights it runs,
+    /// and the `token_min` recipe (see [`crate::words`]).
+    #[must_use]
+    pub fn scorer(&self) -> String {
+        format!("{}.token_min", self.model.scorer_weights())
+    }
+
+    /// Transcribe `samples`, mono 16 kHz in `[-1, 1]` (see
+    /// [`crate::audio::normalize`]), and when `words` asks, score the words of
+    /// a finished transcription.
     ///
     /// `context` is the user's dictation context, as [`crate::context`] folds
     /// it, or empty; it is cut to [`crate::context::MAX_TOKENS`], and every
@@ -840,29 +990,45 @@ impl QwenAsr {
     /// time it grows; a recording long enough to be cut into pieces previews
     /// the finished pieces' text followed by the current one's.
     ///
+    /// The words come back only for a finished transcription in a script
+    /// that separates its words with spaces, and only when every piece's text
+    /// can be traced to the tokens it was decoded from (see [`crate::words`]).
+    ///
     /// # Errors
     /// If the prompt cannot be tokenized.
-    pub fn transcribe(
+    pub fn transcribe_with_words(
         &mut self,
         samples: &[f32],
         language: Language,
         context: &str,
+        words: WordsMode,
         mut should_continue: impl FnMut() -> bool,
         mut on_preview: impl FnMut(&str),
-    ) -> Result<Outcome> {
+    ) -> Result<(Outcome, Option<Vec<Word>>)> {
         let context = prompt::fit_context(&self.tokenizer, context, crate::context::MAX_TOKENS)?;
         let (before, after) = prompt::template(context, language);
         let prefix = self.encode(&before)?;
         let suffix = self.encode(&after)?;
+        let scoring = match words {
+            WordsMode::None => Scoring::Off,
+            WordsMode::Scores => Scoring::Scores,
+            WordsMode::Alternatives => Scoring::Alternatives,
+        };
 
         let mut pieces: Vec<String> = Vec::new();
+        // Each piece's text with the tokens of its characters, while every
+        // piece so far has one.
+        let mut scored: Option<Vec<Scored>> = (scoring != Scoring::Off).then(Vec::new);
         for range in audio::split_points(samples) {
+            let begun = std::time::Instant::now();
             let piece = audio::pad_short(&samples[range]);
             let frames = frame_count(piece.len());
             let mel = log_mel_spectrogram(&piece, &self.filters);
+            let spectrogram = begun.elapsed();
             let encoded = self
                 .model
                 .encode_audio(&mel, frames, &mut crate::qwen3::Taps::off());
+            let queued = begun.elapsed().saturating_sub(spectrogram);
 
             let Self {
                 model, tokenizer, ..
@@ -871,7 +1037,7 @@ impl QwenAsr {
             let mut stopped = false;
             let mut so_far: Vec<u32> = Vec::new();
             let mut shown = String::new();
-            let tokens = model.generate(
+            let decoded = model.generate(
                 Prompt {
                     prefix: &prefix,
                     suffix: &suffix,
@@ -879,6 +1045,7 @@ impl QwenAsr {
                 encoded,
                 max_new_tokens(piece.len()),
                 &self.eos,
+                scoring,
                 |token| {
                     if !should_continue() {
                         stopped = true;
@@ -894,22 +1061,93 @@ impl QwenAsr {
                     ControlFlow::Continue(())
                 },
             );
-            let raw = Self::decode(tokenizer, &tokens);
+            log_timing(piece.len(), &decoded, spectrogram, queued);
+            let raw = Self::decode(tokenizer, &decoded.tokens);
             if stopped {
                 // An answer cut off may not have reached its text yet: before
                 // `<asr_text>` it is the model naming the language, and
                 // `parse_answer` would read a tagless answer as all text. What
                 // a preview would show is what was transcribed.
                 pieces.push(prompt::preview(&raw, language).unwrap_or_default());
-                return Ok(Outcome::Stopped(pieces.concat()));
+                return Ok((Outcome::Stopped(pieces.concat()), None));
             }
-            pieces.push(prompt::parse_answer(&raw, language));
+            let text = prompt::parse_answer(&raw, language);
+            if let Some(parts) = &mut scored {
+                match Self::scored_answer(tokenizer, &decoded, &raw, &text, language) {
+                    Some(part) => parts.push(part),
+                    None => scored = None,
+                }
+            }
+            pieces.push(text);
         }
         // The reference joins the pieces' texts with nothing between them,
         // which reads right for Chinese and runs two words together in
         // English — only past twenty minutes of audio, where a cut is made.
-        Ok(Outcome::Finished(pieces.concat()))
+        let text = pieces.concat();
+        let words = scored.and_then(|parts| {
+            if words::spaceless(&text) {
+                return None;
+            }
+            let joined = Scored::concat(parts);
+            if joined.text != text {
+                return None;
+            }
+            joined.words(words == WordsMode::Alternatives)
+        });
+        Ok((Outcome::Finished(text), words))
     }
+
+    /// The text of one piece's answer with the tokens of its characters:
+    /// `None` when `text` cannot be traced to them.
+    fn scored_answer(
+        tokenizer: &Tokenizer,
+        decoded: &crate::qwen3::model::Decoded,
+        raw: &str,
+        text: &str,
+        language: Language,
+    ) -> Option<Scored> {
+        if decoded.scores.len() != decoded.tokens.len() {
+            return None;
+        }
+        let pieces = words::token_texts(&decoded.tokens, |ids| {
+            tokenizer.decode(ids, true).map_err(|_| ())
+        })
+        .ok()??;
+        let piece_of = |id: u32| tokenizer.decode(&[id], true).ok();
+        let tokens = words::scored_tokens(&pieces, &decoded.scores, &decoded.tokens, piece_of);
+        let whole = Scored::from_pieces(&pieces, tokens);
+        if whole.text != raw.trim_end_matches('\u{FFFD}') {
+            return None;
+        }
+        let span = prompt::answer_span(raw, language)?;
+        let answer = whole.slice(span);
+        (answer.text == text).then_some(answer)
+    }
+}
+
+/// Logs how long one piece took: no text, only lengths and times.
+#[allow(clippy::cast_precision_loss)]
+fn log_timing(
+    samples: usize,
+    decoded: &crate::qwen3::model::Decoded,
+    spectrogram: std::time::Duration,
+    queued: std::time::Duration,
+) {
+    let tokens = decoded.tokens.len();
+    let per_token = if tokens > 1 {
+        decoded.rest.as_secs_f64() * 1e3 / (tokens - 1) as f64
+    } else {
+        0.0
+    };
+    log::info!(
+        "piece of {:.2}s: first token after {:.1} ms, {tokens} tokens, {:.2} ms a token after it; \
+         spectrogram {:.1} ms, encoder queued in {:.1} ms",
+        samples as f64 / f64::from(SAMPLE_RATE),
+        decoded.first_token.as_secs_f64() * 1e3,
+        per_token,
+        spectrogram.as_secs_f64() * 1e3,
+        queued.as_secs_f64() * 1e3,
+    );
 }
 
 #[cfg(test)]
@@ -955,6 +1193,10 @@ mod tests {
     /// path, the prompt, the decoding and the parsing — when a checkpoint is
     /// at hand: `QWEN3_ASR_BACKEND_DIR` names a backend directory holding
     /// `models/qwen3-asr-0.6b`.
+    ///
+    /// The words are checked, not the punctuation: dense weights put a
+    /// semicolon after "for you", the `Q4_K_M` ones of the published GGUF a
+    /// full stop.
     #[test]
     fn transcribes_the_fixture_when_weights_are_present() {
         let Some(dir) = std::env::var_os("QWEN3_ASR_BACKEND_DIR") else {
@@ -966,8 +1208,20 @@ mod tests {
         );
         let samples = crate::audio::normalize(samples, SAMPLE_RATE);
         let mut model = QwenAsr::load(Path::new(&dir), "qwen3-asr-0.6b", None, &|_| {}).unwrap();
-        let expected = "And so, my fellow Americans, ask not what your country can do for you; \
-                        ask what you can do for your country.";
+        let expected = "and so my fellow americans ask not what your country can do for you \
+                        ask what you can do for your country";
+        let words = |text: &str| -> String {
+            text.split_whitespace()
+                .map(|w| {
+                    w.chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .flat_map(char::to_lowercase)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut finished = String::new();
         for language in [Language::Detect, Language::Forced("English")] {
             let mut previews = Vec::new();
             let outcome = model
@@ -979,10 +1233,14 @@ mod tests {
                     |p| previews.push(p.to_string()),
                 )
                 .unwrap();
-            assert_eq!(outcome, Outcome::Finished(expected.to_string()));
+            let Outcome::Finished(text) = outcome else {
+                panic!("the transcription did not finish: {outcome:?}");
+            };
+            assert_eq!(words(&text), expected, "{text:?}");
             assert!(previews.len() > 5, "{previews:?}");
-            assert_eq!(previews.last().map(String::as_str), Some(expected));
-            assert!(expected.starts_with(&previews[0]), "{previews:?}");
+            assert_eq!(previews.last(), Some(&text));
+            assert!(text.starts_with(&previews[0]), "{previews:?}");
+            finished = text;
         }
         // A stop after five tokens keeps what those five said.
         let mut tokens = 0;
@@ -1001,7 +1259,7 @@ mod tests {
         let Outcome::Stopped(text) = outcome else {
             panic!("the transcription was not stopped: {outcome:?}");
         };
-        assert!(!text.is_empty() && expected.starts_with(&text), "{text:?}");
+        assert!(!text.is_empty() && finished.starts_with(&text), "{text:?}");
         // Detecting, the first tokens name the language: a stop there has
         // transcribed nothing yet, and must not answer with the word
         // `language`.
@@ -1167,6 +1425,65 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(outcome, Outcome::Stopped(_)), "{outcome:?}");
+    }
+
+    /// Words come back only when asked for, line up with the text, and carry
+    /// scores in `[0, 1]`; the fixture's noise is whatever it decodes, so the
+    /// words are checked against it rather than against a transcript.
+    #[test]
+    fn transcribes_with_words_when_asked() {
+        let backend = fixture::backend(Layout::Single);
+        let mut model = load_fixture(&backend).unwrap();
+        // The weights the load ran, and the recipe: on a CPU always dense.
+        let weights = Precision::for_device(model.model.device())
+            .unwrap()
+            .scorer_weights(model.model.dtype());
+        assert_eq!(model.scorer(), format!("{weights}.token_min"));
+        if !ON_GPU {
+            assert_eq!(model.scorer(), "f32.token_min");
+        }
+        let samples = warm_up_audio(3.0);
+        for language in [Language::Detect, Language::Forced("English")] {
+            let (_, none) = model
+                .transcribe_with_words(&samples, language, "", WordsMode::None, || true, |_| {})
+                .unwrap();
+            assert!(none.is_none());
+            for mode in [WordsMode::Scores, WordsMode::Alternatives] {
+                let (outcome, words) = model
+                    .transcribe_with_words(&samples, language, "", mode, || true, |_| {})
+                    .unwrap();
+                let Outcome::Finished(text) = outcome else {
+                    panic!("not finished: {outcome:?}");
+                };
+                let plain = model
+                    .transcribe(&samples, language, "", || true, |_| {})
+                    .unwrap();
+                assert_eq!(plain, Outcome::Finished(text.clone()));
+                if let Some(words) = words {
+                    assert!(
+                        words
+                            .iter()
+                            .map(|w| w.text.as_str())
+                            .eq(text.split_whitespace())
+                    );
+                    for word in &words {
+                        assert!((0.0..=1.0).contains(&word.score), "{word:?}");
+                        if mode == WordsMode::Scores {
+                            assert!(word.alternatives.is_none());
+                        }
+                    }
+                } else {
+                    // Only a transcript a repetition fix edited, or one in a
+                    // script without spaces, goes without.
+                    assert!(
+                        crate::words::spaceless(&text)
+                            || prompt::fix_repetitions(&text, 20) != text
+                            || text.chars().count() > 2 * 20,
+                        "{text:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// A context lengthens the prompt: a short one within the prefill's first

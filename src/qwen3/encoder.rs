@@ -67,8 +67,9 @@ impl EncoderAttention {
             scale: None,
             softcap: None,
             is_causal: false,
+            ..AttentionModuleOptions::default()
         };
-        let out = attention(q, k, v, None, bias.cloned(), options)
+        let out = attention(q, k, v, None, bias.cloned(), None, options)
             .swap_dims(1, 2)
             .reshape([w, l, d]);
         self.out_proj.forward(out)

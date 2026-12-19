@@ -51,10 +51,26 @@ build-metal *args:
 # release workflow tarballs it under the same name, so a local install and a
 # published one stage the same bytes.
 #
-# Build and stage the binary for Import-from-dir. Usage: just stage [args]
+# `build.json` goes beside it and says which of the manifest's accelerators this
+# build has. Super Voice reads it when the directory is installed; without it,
+# it cannot tell, and keeps whichever accelerator was selected before. The
+# staged binary names its own accelerator, so the two cannot disagree. A CUDA
+# build's has no `cuda_major`: the binary does not know it, and the file may
+# leave it out. The old file goes first, so a stage that fails leaves none.
+#
+# Build and stage the binary, to install this directory in Super Voice with
+# "Install manually" > "Local folder". Usage: just stage [args]
 stage *args: (build-release args)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rm -f build.json
     cp target/release/super-voice-backend-qwen-asr super-voice-backend-qwen-asr
-    @echo "staged super-voice-backend-qwen-asr — this directory is now installable with Import from dir"
+    accel="$(./super-voice-backend-qwen-asr --built-for)"
+    target="$(rustc --print host-tuple)"
+    : "${accel:?the staged binary named no accelerator}" "${target:?rustc named no host target}"
+    trap 'rm -f build.json' ERR
+    printf '{ "target": "%s", "accel": "%s" }\n' "$target" "$accel" > build.json
+    echo "staged super-voice-backend-qwen-asr ($accel) — install this directory in Super Voice with Install manually > Local folder"
 
 # Remove build output.
 clean:
@@ -62,7 +78,7 @@ clean:
 
 # Remove build output and every generated artifact in the tree.
 clean-all: clean
-    rm -f super-voice-backend-qwen-asr lcov.info *.profraw *.profdata
+    rm -f super-voice-backend-qwen-asr build.json lcov.info *.profraw *.profdata
 
 # Runs a clippy check — mirrors Super Voice's lint.
 check *args:
@@ -159,6 +175,15 @@ parity model="qwen3-asr-0.6b" dtype="f32" ref_dtype="float32" *args: parity-env 
         sed 's|url = "\([^"]*\)/config.json".*|\1|')
     for f in preprocessor_config.json chat_template.json; do
         [ -f "$dir/$f" ] || curl -fsSL --retry 3 -o "$dir/$f" "$base/$f"
+    done
+    # Both sides read the checkpoint as Qwen publishes it, in safetensors,
+    # where the manifest has the backend download GGUF files.
+    case "{{ model }}" in
+        qwen3-asr-1.7b) checkpoint="model.safetensors.index.json model-00001-of-00002.safetensors model-00002-of-00002.safetensors" ;;
+        *) checkpoint="model.safetensors" ;;
+    esac
+    for f in $checkpoint; do
+        [ -f "$dir/$f" ] || curl -fL --retry 3 -o "$dir/$f" "$base/$f"
     done
     [ -f "$dump" ] || "{{ parity_venv }}/bin/python" scripts/parity_dump.py \
         "{{ test_backend }}/models/{{ model }}" tests/data/jfk.wav "$dump" --dtype {{ ref_dtype }}

@@ -26,6 +26,7 @@ use crate::lang::{self, Language};
 use crate::model::{self, LoadError, Outcome, QwenAsr};
 use crate::model_thread::ModelThread;
 use crate::progress::{Phase, Report};
+use crate::words::{Word, WordsMode};
 
 /// Where the model is in its lifecycle, as `GET /v1/status` reports it.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,8 +104,8 @@ impl AppState {
     /// Stop any transcription and free the model on its thread, so the device
     /// has nothing left to do when the process exits and the driver tears
     /// itself down. Gives up after [`SHUTDOWN_WAIT`], on a prepare or a load
-    /// still running.
-    pub async fn shut_down(&self) {
+    /// still running, and answers whether the model thread was free.
+    pub async fn shut_down(&self) -> bool {
         self.cancelled.store(true, Ordering::SeqCst);
         let released = self.model.run(|slot| {
             if let Some(model) = slot.take() {
@@ -113,7 +114,9 @@ impl AppState {
         });
         if tokio::time::timeout(SHUTDOWN_WAIT, released).await.is_err() {
             log::warn!("the model thread is busy; exiting without freeing the model");
+            return false;
         }
+        true
     }
 }
 
@@ -401,6 +404,10 @@ async fn cancel(State(s): State<Arc<AppState>>) -> Response {
 struct TranscribeOptions {
     #[serde(default)]
     stream_realtime: Option<bool>,
+    /// Word confidence: `none` (the default), `scores` or `alternatives`.
+    /// Anything else asks for none, as an older backend would read it.
+    #[serde(default)]
+    words: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -454,16 +461,14 @@ async fn transcribe(
             "this model does not transcribe that language",
         );
     };
-    let stream = req
-        .options
-        .unwrap_or_default()
-        .stream_realtime
-        .unwrap_or(false);
+    let options = req.options.unwrap_or_default();
+    let stream = options.stream_realtime.unwrap_or(false);
     let input = Input {
         audio,
         sample_rate,
         language,
         context: crate::context::from_headers(&headers),
+        words: WordsMode::parse(options.words.as_deref()),
     };
 
     if stream {
@@ -489,6 +494,23 @@ struct Input {
     language: Language,
     /// The dictation context, folded; empty when there is none.
     context: String,
+    /// What it asks of the words.
+    words: WordsMode,
+}
+
+/// A transcription's outcome, and its words when it asked for them and they
+/// could be made, with the `scorer` id they carry.
+type Transcribed = (Outcome, Option<(String, Vec<Word>)>);
+
+/// The result body of a finished transcription: `transcription`, and beside
+/// it `scorer` and `words` when there are words.
+fn finished(text: &str, words: Option<(String, Vec<Word>)>) -> Value {
+    let mut body = json!({ "transcription": text });
+    if let Some((scorer, words)) = words {
+        body["scorer"] = json!(scorer);
+        body["words"] = json!(words);
+    }
+    body
 }
 
 /// Runs on the model thread: one transcription, with the busy and cancel flags
@@ -498,12 +520,13 @@ fn run_transcription(
     state: &AppState,
     input: Input,
     mut on_preview: impl FnMut(&str) -> bool,
-) -> anyhow::Result<Outcome> {
+) -> anyhow::Result<Transcribed> {
     let Input {
         audio,
         sample_rate,
         language,
         context,
+        words,
     } = input;
     let Some(model) = slot.as_mut() else {
         anyhow::bail!("no model is loaded");
@@ -512,17 +535,28 @@ fn run_transcription(
     state.busy.store(true, Ordering::SeqCst);
     let _idle = Idle(&state.busy);
 
+    let started = std::time::Instant::now();
     let samples = crate::audio::normalize(audio, sample_rate);
     // Whether anyone still reads the previews: read by one callback and
     // written by the other.
     let listening = std::cell::Cell::new(true);
-    model.transcribe(
+    let transcribed = model.transcribe_with_words(
         &samples,
         language,
         &context,
+        words,
         || listening.get() && !state.cancelled.load(Ordering::SeqCst),
         |text| listening.set(on_preview(text)),
-    )
+    );
+    model.release_memory();
+    let (outcome, words) = transcribed?;
+    #[allow(clippy::cast_precision_loss)]
+    let seconds = samples.len() as f64 / f64::from(crate::qwen3::audio::SAMPLE_RATE);
+    log::info!(
+        "transcribed {seconds:.2}s of audio in {:.1} ms",
+        started.elapsed().as_secs_f64() * 1e3
+    );
+    Ok((outcome, words.map(|words| (model.scorer(), words))))
 }
 
 async fn transcribe_oneshot(s: &Arc<AppState>, input: Input) -> Response {
@@ -535,7 +569,12 @@ async fn transcribe_oneshot(s: &Arc<AppState>, input: Input) -> Response {
         // A cancelled one-shot answers with what it had transcribed, as a
         // success: the daemon's repeated passes tolerate a partial one, and the
         // Python backend answered a cancelled call with `200` too.
-        Some(Ok(Outcome::Finished(text) | Outcome::Stopped(text))) => (
+        Some(Ok((Outcome::Finished(text), words))) => {
+            let mut body = finished(&text, words);
+            body["status"] = json!("success");
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Some(Ok((Outcome::Stopped(text), _))) => (
             StatusCode::OK,
             Json(json!({ "status": "success", "transcription": text })),
         )
@@ -572,9 +611,9 @@ fn transcribe_streaming(s: &Arc<AppState>, input: Input) -> Response {
             send(sse("preview", &json!({ "text": text })))
         });
         let _ = match result {
-            Ok(Outcome::Finished(text)) => send(sse("done", &json!({ "transcription": text }))),
+            Ok((Outcome::Finished(text), words)) => send(sse("done", &finished(&text, words))),
             // The contract ends a cancelled stream with an error frame.
-            Ok(Outcome::Stopped(_)) => send(sse("error", &json!({ "message": "cancelled" }))),
+            Ok((Outcome::Stopped(_), _)) => send(sse("error", &json!({ "message": "cancelled" }))),
             Err(e) => {
                 log::error!("transcription failed: {e:#}");
                 send(sse("error", &json!({ "message": "inference_failed" })))
@@ -1062,15 +1101,35 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["status"], "success");
             assert!(body["transcription"].is_string(), "{body}");
+            assert!(body.get("words").is_none(), "{body}");
         }
         assert!(!state.busy.load(Ordering::SeqCst));
+        // Asked for, words come with the scorer that made them, or not at
+        // all.
+        let body = json!({ "audio_data": tone(2.0, 16_000), "options": { "words": "scores" } });
+        let (status, body) = call(app.clone(), post("/v1/transcribe", &body)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body.get("words").is_some(),
+            body.get("scorer").is_some(),
+            "{body}"
+        );
+        if let Some(words) = body["words"].as_array() {
+            let text = body["transcription"].as_str().unwrap();
+            assert!(
+                words
+                    .iter()
+                    .map(|w| w["text"].as_str().unwrap())
+                    .eq(text.split_whitespace())
+            );
+        }
     }
 
     #[tokio::test]
     async fn a_shutdown_frees_the_model() {
         let backend = fixture::backend(Layout::Single);
         let (_, state) = loaded(&backend).await;
-        state.shut_down().await;
+        assert!(state.shut_down().await);
         assert_eq!(state.model.run(|slot| slot.is_none()).await, Some(true));
     }
 

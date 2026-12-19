@@ -29,6 +29,7 @@ mod progress;
 mod prompt;
 mod qwen3;
 mod server;
+mod words;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -80,6 +81,15 @@ fn cache_dir() -> PathBuf {
 }
 
 fn main() -> Result<()> {
+    // Asked by `just stage`, for the `build.json` it writes beside the binary.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--built-for")
+    {
+        println!("{}", model::BUILT_FOR);
+        return Ok(());
+    }
+
     // CubeCL's ROCm compiler goes through pliron, which logs its whole IR
     // after every pass at `info`: a cold ROCm load under the daemon's
     // `RUST_LOG=info` wrote 10 GB of log. `RUST_LOG` is parsed after this
@@ -91,18 +101,18 @@ fn main() -> Result<()> {
 
     // Before anything touches a device: the kernel cache's location is frozen
     // the first time `CubeCL` reads its configuration, and the driver's own
-    // cache the first time CUDA initializes.
+    // cache setting the first time CUDA initializes.
     let cache = cache_dir();
     if let Err(e) = std::fs::create_dir_all(&cache) {
         log::warn!("creating {}: {e}", cache.display());
     }
-    // The NVIDIA driver keeps its PTX-to-SASS translations under
-    // `$HOME/.nv`, read-only in the sandbox. Only when nothing chose a place:
-    // the daemon's own choice wins.
-    if std::env::var_os("CUDA_CACHE_PATH").is_none() {
+    // CubeCL keeps the machine code of every kernel in its own cache, so the
+    // NVIDIA driver's copy is never read back (`docs/cuda-driver-cache.md`).
+    // A value the environment already sets wins.
+    if cfg!(feature = "cuda") && std::env::var_os("CUDA_CACHE_DISABLE").is_none() {
         // Safety: no other thread exists yet — the runtime is built below, and
         // nothing before this line spawns one.
-        unsafe { std::env::set_var("CUDA_CACHE_PATH", cache.join("nv")) };
+        unsafe { std::env::set_var("CUDA_CACHE_DISABLE", "1") };
     }
     model::configure_kernel_cache(&cache);
 
@@ -114,6 +124,33 @@ fn main() -> Result<()> {
         .build()
         .context("building the async runtime")?
         .block_on(serve(backend_dir))
+}
+
+/// End the process now, skipping its exit's teardown, for a shutdown that
+/// found the model thread busy: a kernel build or a load cannot be stopped
+/// partway.
+///
+/// A normal exit first closes `CubeCL`'s device services, and waits up to
+/// 30 seconds for each runner to reach the close, which a runner compiling a
+/// batch of kernels does not until the batch ends. The work on it then fails
+/// against the closed service and panics, and the CUDA driver's own teardown
+/// runs under threads still using it: a cold CUDA load stopped mid-batch took
+/// 73 seconds to exit, panicking. `_exit` ends it as the daemon's `SIGKILL`
+/// would; what the kernel cache holds is already committed, entry by entry,
+/// and the next load goes on from it.
+fn exit_now() -> ! {
+    log::logger().flush();
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn _exit(status: std::ffi::c_int) -> !;
+        }
+        // Safety: `_exit` takes any status and does not return; it runs no
+        // handler and touches no state of this process.
+        unsafe { _exit(0) }
+    }
+    #[cfg(not(unix))]
+    std::process::exit(0)
 }
 
 async fn serve(backend_dir: PathBuf) -> Result<()> {
@@ -155,7 +192,9 @@ async fn serve(backend_dir: PathBuf) -> Result<()> {
             _ = terminate.recv() => {
                 log::info!("SIGTERM; shutting down");
                 let _ = std::fs::remove_file(&socket_path);
-                state.shut_down().await;
+                if !state.shut_down().await {
+                    exit_now();
+                }
                 return Ok(());
             }
         };

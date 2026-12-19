@@ -101,18 +101,18 @@ fn main() -> Result<()> {
 
     // Before anything touches a device: the kernel cache's location is frozen
     // the first time `CubeCL` reads its configuration, and the driver's own
-    // cache the first time CUDA initializes.
+    // cache setting the first time CUDA initializes.
     let cache = cache_dir();
     if let Err(e) = std::fs::create_dir_all(&cache) {
         log::warn!("creating {}: {e}", cache.display());
     }
-    // The NVIDIA driver keeps its PTX-to-SASS translations under
-    // `$HOME/.nv`, read-only in the sandbox. Only when nothing chose a place:
-    // the daemon's own choice wins.
-    if std::env::var_os("CUDA_CACHE_PATH").is_none() {
+    // CubeCL keeps the machine code of every kernel in its own cache, so the
+    // NVIDIA driver's copy is never read back (`docs/cuda-driver-cache.md`).
+    // A value the environment already sets wins.
+    if cfg!(feature = "cuda") && std::env::var_os("CUDA_CACHE_DISABLE").is_none() {
         // Safety: no other thread exists yet — the runtime is built below, and
         // nothing before this line spawns one.
-        unsafe { std::env::set_var("CUDA_CACHE_PATH", cache.join("nv")) };
+        unsafe { std::env::set_var("CUDA_CACHE_DISABLE", "1") };
     }
     model::configure_kernel_cache(&cache);
 

@@ -81,6 +81,15 @@ fn cache_dir() -> PathBuf {
 }
 
 fn main() -> Result<()> {
+    // Asked by `just stage`, for the `build.json` it writes beside the binary.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--built-for")
+    {
+        println!("{}", model::BUILT_FOR);
+        return Ok(());
+    }
+
     // CubeCL's ROCm compiler goes through pliron, which logs its whole IR
     // after every pass at `info`: a cold ROCm load under the daemon's
     // `RUST_LOG=info` wrote 10 GB of log. `RUST_LOG` is parsed after this

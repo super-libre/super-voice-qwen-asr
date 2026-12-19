@@ -26,8 +26,9 @@
     # through CubeCL.
     buildid = "1"
     # The model in `src/qwen3` is written against Burn, pinned by revision to the
-    # fork's `wip/asr-combined`: the stack the S1, Qwen TTS and Voxtral backends
-    # run on (upstream Burn plus the fork's fusion fixes and `burn-kquant`, with
+    # fork's `wip/burn-kquant-windows`, which is `wip/asr-combined` plus a fix
+    # that lets the GGUF reader build on Windows. That is the stack the S1, Qwen
+    # TTS and Voxtral backends run on (upstream Burn plus the fork's fusion fixes and `burn-kquant`, with
     # the loader that turns safetensors weights into K-quant blocks as they are
     # read), plus `burn-kquant`'s GGUF reader, its product of many rows by the
     # blocks, and two commits that let an f16 convolution run as a matmul over
@@ -42,7 +43,7 @@
     # every GPU generation instead of one per CUDA compute capability.
     burn = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
         features = ["default", "cubecl"]
     }
     # Keeps the text decoder's projections as Q4_K and Q6_K blocks on the GPU
@@ -53,13 +54,13 @@
     # the manifest downloads (`src/qwen3/gguf.rs`).
     burn-kquant = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
         default-features = false,
         features = ["loader", "gguf"]
     }
     burn-store = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
         default-features = false,
         features = ["safetensors", "std"]
     }
@@ -67,7 +68,7 @@
     # copied before the next step is queued (`src/qwen3/model.rs`).
     burn-std = {
         git = "https://github.com/jorge-menjivar/burn.git",
-        rev = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+        rev = "aa8ebc7edc454432fac08dfb1fe80890603800b6",
         default-features = false,
         features = ["std"]
     }

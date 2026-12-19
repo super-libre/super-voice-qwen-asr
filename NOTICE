@@ -34,8 +34,9 @@ Copyright (c) 2022 Nathaniel Simard & Burn Framework Contributors.
 https://github.com/tracel-ai/burn
 
 The inference framework, pinned to https://github.com/jorge-menjivar/burn at
-revision b9813dc447c5c0e89a1e871a80c9fdfdb23809d2 (branch `wip/asr-combined`):
-upstream Burn plus the fork's fusion fixes, graph capture and `burn-kquant`,
+revision aa8ebc7edc454432fac08dfb1fe80890603800b6 (branch
+`wip/burn-kquant-windows`, which is `wip/asr-combined` plus a fix that lets the
+GGUF reader build on Windows): upstream Burn plus the fork's fusion fixes, graph capture and `burn-kquant`,
 which keeps the decoder's projections as Q4_K and Q6_K blocks and reads
 llama.cpp GGUF files. Its quantizer and the Q4_K_M placement follow
 llama.cpp's (MIT, Copyright (c) 2023-2024 The ggml authors,

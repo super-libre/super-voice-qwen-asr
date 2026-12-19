@@ -104,8 +104,8 @@ impl AppState {
     /// Stop any transcription and free the model on its thread, so the device
     /// has nothing left to do when the process exits and the driver tears
     /// itself down. Gives up after [`SHUTDOWN_WAIT`], on a prepare or a load
-    /// still running.
-    pub async fn shut_down(&self) {
+    /// still running, and answers whether the model thread was free.
+    pub async fn shut_down(&self) -> bool {
         self.cancelled.store(true, Ordering::SeqCst);
         let released = self.model.run(|slot| {
             if let Some(model) = slot.take() {
@@ -114,7 +114,9 @@ impl AppState {
         });
         if tokio::time::timeout(SHUTDOWN_WAIT, released).await.is_err() {
             log::warn!("the model thread is busy; exiting without freeing the model");
+            return false;
         }
+        true
     }
 }
 
@@ -1125,7 +1127,7 @@ mod tests {
     async fn a_shutdown_frees_the_model() {
         let backend = fixture::backend(Layout::Single);
         let (_, state) = loaded(&backend).await;
-        state.shut_down().await;
+        assert!(state.shut_down().await);
         assert_eq!(state.model.run(|slot| slot.is_none()).await, Some(true));
     }
 

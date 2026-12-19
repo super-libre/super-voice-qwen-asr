@@ -126,6 +126,33 @@ fn main() -> Result<()> {
         .block_on(serve(backend_dir))
 }
 
+/// End the process now, skipping its exit's teardown, for a shutdown that
+/// found the model thread busy: a kernel build or a load cannot be stopped
+/// partway.
+///
+/// A normal exit first closes `CubeCL`'s device services, and waits up to
+/// 30 seconds for each runner to reach the close, which a runner compiling a
+/// batch of kernels does not until the batch ends. The work on it then fails
+/// against the closed service and panics, and the CUDA driver's own teardown
+/// runs under threads still using it: a cold CUDA load stopped mid-batch took
+/// 73 seconds to exit, panicking. `_exit` ends it as the daemon's `SIGKILL`
+/// would; what the kernel cache holds is already committed, entry by entry,
+/// and the next load goes on from it.
+fn exit_now() -> ! {
+    log::logger().flush();
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn _exit(status: std::ffi::c_int) -> !;
+        }
+        // Safety: `_exit` takes any status and does not return; it runs no
+        // handler and touches no state of this process.
+        unsafe { _exit(0) }
+    }
+    #[cfg(not(unix))]
+    std::process::exit(0)
+}
+
 async fn serve(backend_dir: PathBuf) -> Result<()> {
     let socket_path =
         PathBuf::from(backend_var(ENV_SOCKET).with_context(|| format!("{ENV_SOCKET} is not set"))?);
@@ -165,7 +192,9 @@ async fn serve(backend_dir: PathBuf) -> Result<()> {
             _ = terminate.recv() => {
                 log::info!("SIGTERM; shutting down");
                 let _ = std::fs::remove_file(&socket_path);
-                state.shut_down().await;
+                if !state.shut_down().await {
+                    exit_now();
+                }
                 return Ok(());
             }
         };

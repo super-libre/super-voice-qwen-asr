@@ -3,7 +3,8 @@
 //!
 //! A subprocess backend: the daemon spawns this binary inside a hardened
 //! `systemd-run --user` transient unit and drives the `/v1` contract over a
-//! Unix socket. Environment variables are the whole interface —
+//! Unix socket, or on Windows a named pipe whose first instance it hands down
+//! (see `transport`). Environment variables are the whole interface —
 //! `SUPER_VOICE_BACKEND_SOCKET` names the socket to bind,
 //! `SUPER_VOICE_BACKEND_DIR` the directory holding `backend.toml` and the
 //! downloaded weights, and `SUPER_VOICE_BACKEND_CACHE_DIR`, when the daemon
@@ -29,6 +30,7 @@ mod progress;
 mod prompt;
 mod qwen3;
 mod server;
+mod transport;
 mod words;
 
 use std::ffi::OsString;
@@ -38,9 +40,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
-use tokio::net::UnixListener;
 
-/// Names the Unix socket to bind.
+/// Names the Unix socket to bind, or on Windows the pipe to serve.
 const ENV_SOCKET: &str = "SUPER_VOICE_BACKEND_SOCKET";
 /// Names the backend's own directory.
 const ENV_DIR: &str = "SUPER_VOICE_BACKEND_DIR";
@@ -156,23 +157,11 @@ fn exit_now() -> ! {
 async fn serve(backend_dir: PathBuf) -> Result<()> {
     let socket_path =
         PathBuf::from(backend_var(ENV_SOCKET).with_context(|| format!("{ENV_SOCKET} is not set"))?);
-    // Before the socket exists: the daemon may send SIGTERM as soon as it
-    // sees it, and one that lands before the handler kills the process
-    // outright, leaving the socket behind.
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("installing the SIGTERM handler")?;
-    // The socket directory is the one path the sandbox leaves writable, and a
-    // stale socket from a killed unit would make `bind` fail with EADDRINUSE.
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let _ = std::fs::remove_file(&socket_path);
-    let listener = UnixListener::bind(&socket_path)
-        .with_context(|| format!("binding {}", socket_path.display()))?;
+    let mut terminate = transport::Terminate::install()?;
+    let mut listener = transport::Listener::bind(&socket_path)?;
     log::info!(
         "qwen3-asr backend listening on {} (dir {})",
-        socket_path.display(),
+        listener.path().display(),
         backend_dir.display()
     );
 
@@ -180,18 +169,18 @@ async fn serve(backend_dir: PathBuf) -> Result<()> {
     let app = server::router(Arc::clone(&state));
 
     loop {
-        let (stream, _) = tokio::select! {
+        let stream = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok(pair) => pair,
+                Ok(stream) => stream,
                 Err(e) => {
                     log::error!("accept failed: {e}");
                     continue;
                 }
             },
             // The daemon stops a backend with SIGTERM: close the socket and go.
-            _ = terminate.recv() => {
+            () = terminate.recv() => {
                 log::info!("SIGTERM; shutting down");
-                let _ = std::fs::remove_file(&socket_path);
+                listener.remove();
                 if !state.shut_down().await {
                     exit_now();
                 }

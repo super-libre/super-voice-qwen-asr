@@ -116,6 +116,16 @@
     # `ServiceExt::oneshot` for in-process router tests.
     tower = { version = "0.5", features = ["util"] }
 
+# Windows: the protocol test creates the backend's pipe and hands it down, as
+# the daemon does.
+[target.'cfg(windows)'.dev-dependencies]
+    windows-sys = { version = "0.61", features = [
+        "Win32_Foundation",
+        "Win32_Security",
+        "Win32_Storage_FileSystem",
+        "Win32_System_Pipes",
+    ] }
+
 # One accelerator per build, as the asset it ships in declares. `flex` is the
 # default because it is the one that runs anywhere: a pure-Rust CPU backend
 # with nothing to detect and no driver to find.

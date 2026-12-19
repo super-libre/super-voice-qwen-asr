@@ -12,6 +12,9 @@
 # a build that kept the default `flex` alongside `cuda` would carry two
 # backends.
 
+# Windows has no `sh`: recipes run in cmd there.
+set windows-shell := ["cmd.exe", "/c"]
+
 hf := "https://huggingface.co/Qwen"
 test_backend := justfile_directory() / "target/test-backend"
 parity_venv := justfile_directory() / "target/parity-venv"

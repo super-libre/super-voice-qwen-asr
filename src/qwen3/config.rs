@@ -154,6 +154,9 @@ impl Config {
                 scaling.rope_type
             ));
         }
+        if text.attention_bias {
+            return Err("attention_bias is not implemented".to_string());
+        }
         if audio.output_dim != text.hidden_size {
             return Err(format!(
                 "the audio encoder outputs {} values per frame, the decoder reads {}",

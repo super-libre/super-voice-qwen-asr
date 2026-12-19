@@ -160,6 +160,15 @@ parity model="qwen3-asr-0.6b" dtype="f32" ref_dtype="float32" *args: parity-env 
     for f in preprocessor_config.json chat_template.json; do
         [ -f "$dir/$f" ] || curl -fsSL --retry 3 -o "$dir/$f" "$base/$f"
     done
+    # Both sides read the checkpoint as Qwen publishes it, in safetensors,
+    # where the manifest has the backend download GGUF files.
+    case "{{ model }}" in
+        qwen3-asr-1.7b) checkpoint="model.safetensors.index.json model-00001-of-00002.safetensors model-00002-of-00002.safetensors" ;;
+        *) checkpoint="model.safetensors" ;;
+    esac
+    for f in $checkpoint; do
+        [ -f "$dir/$f" ] || curl -fL --retry 3 -o "$dir/$f" "$base/$f"
+    done
     [ -f "$dump" ] || "{{ parity_venv }}/bin/python" scripts/parity_dump.py \
         "{{ test_backend }}/models/{{ model }}" tests/data/jfk.wav "$dump" --dtype {{ ref_dtype }}
     SUPER_VOICE_PARITY_REF="$dump" SUPER_VOICE_BACKEND_DIR="{{ test_backend }}" \

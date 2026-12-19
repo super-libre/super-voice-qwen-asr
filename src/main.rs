@@ -29,6 +29,7 @@ mod progress;
 mod prompt;
 mod qwen3;
 mod server;
+mod words;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

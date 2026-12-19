@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The text decoder's projections kept as `Q4_K` and `Q6_K` blocks on the GPU.
+//!
+//! The checkpoints ship bf16 weights, and a decoding step reads every one of
+//! the decoder's: about 3.4 GB a token for the 1.7B model's in f16, with its
+//! output head. `burn-kquant` keeps the blocks and computes with them instead:
+//!
+//! - one row times a matrix's transpose reads each block once and unpacks it
+//!   in registers, so a step reads about a third of the bytes it read in f16;
+//! - a prefill runs `burn-kquant`'s product of many rows by the blocks, which
+//!   decodes them a stage at a time beside the activations rather than
+//!   unpacking the whole matrix: on an AMD BC-250 the first token comes 22%
+//!   (1.7B) and 17% (0.6B) sooner than when each projection is unpacked into
+//!   a scratch matrix for the tuned matmul, which `QWEN_ASR_PREFILL=unpack`
+//!   still does (see [`Prefill`]).
+//!
+//! The blocks come from the published GGUF files as they are
+//! ([`super::gguf`]), or, from a safetensors checkpoint, are made as the
+//! weights are read by `burn-kquant`'s loader (see [`super::Precision`]),
+//! whose quantizer is llama.cpp's reference one. This module holds the layers
+//! that choose between them and the dense weights that
+//! `QWEN_ASR_WEIGHTS=dense`, and the CPU build, keep.
+//!
+//! Taken from the Voxtral backend's port to the same loader
+//! (`super-voice-voxtral`, `src/voxtral/kquant.rs`), with one change: the
+//! dense weight is a [`Linear`] of its own, so that the CPU build's row-major
+//! layout is still made by the store's transpose of a `Linear`'s weight (see
+//! [`super::linear_config`]). The checkpoint's `….q_proj.weight` is loaded as
+//! `….q_proj.dense.weight` ([`super::model`]'s remapper).
+
+use burn::module::{Param, ParamId};
+use burn::nn::{Linear, LinearConfig};
+use burn::prelude::*;
+use burn::tensor::{DType, TensorData};
+use burn_kquant::BlockKind;
+use burn_kquant::loader::Quantizer;
+
+/// Where a model built with blocks gets them.
+pub trait BlockSource: Sync {
+    /// The repacked blocks of the checkpoint's tensor `name`, a `rows × cols`
+    /// matrix, as a one-dimensional `u32` tensor: `None` where that tensor
+    /// stays dense.
+    fn blocks(&self, name: &str, rows: usize, cols: usize) -> Option<(BlockKind, TensorData)>;
+
+    /// The kind [`Self::blocks`] would give the tensor `name` of `cols`
+    /// columns, without making them.
+    fn kind(&self, name: &str, cols: usize) -> Option<BlockKind>;
+}
+
+impl BlockSource for Quantizer {
+    fn blocks(&self, name: &str, rows: usize, cols: usize) -> Option<(BlockKind, TensorData)> {
+        let (kind, words) = Quantizer::blocks(self, name, rows, cols)?;
+        let len = words.len();
+        Some((kind, TensorData::new(words, [len])))
+    }
+
+    fn kind(&self, name: &str, cols: usize) -> Option<BlockKind> {
+        Quantizer::kind(self, name, cols)
+    }
+}
+
+/// Zero blocks where a placement would make blocks, for a model that only
+/// compiles its kernels.
+pub struct ZeroBlocks<'a> {
+    pub kind: &'a (dyn Fn(&str) -> Option<BlockKind> + Sync),
+}
+
+impl BlockSource for ZeroBlocks<'_> {
+    fn blocks(&self, name: &str, rows: usize, cols: usize) -> Option<(BlockKind, TensorData)> {
+        let kind = self.kind(name, cols)?;
+        let words = burn_kquant::loader::zeros(kind, rows, cols);
+        let len = words.len();
+        Some((kind, TensorData::new(words, [len])))
+    }
+
+    fn kind(&self, name: &str, cols: usize) -> Option<BlockKind> {
+        if !cols.is_multiple_of(burn_kquant::QK_K) {
+            return None;
+        }
+        (self.kind)(name)
+    }
+}
+
+/// How a model keeps its projection weights.
+#[derive(Clone, Copy)]
+pub enum Weights<'a> {
+    /// Dense, in the compute type, filled in afterwards by the store.
+    Dense,
+    /// As blocks where the source has them, while the model is built; dense
+    /// elsewhere.
+    Blocks(&'a dyn BlockSource),
+}
+
+impl Weights<'_> {
+    /// Whether the tensors `names`, of `cols` columns, are all blocks of one
+    /// kind: what [`QFused`] keeps as one matrix.
+    pub fn same_kind(self, names: &[String], cols: usize) -> bool {
+        let Weights::Blocks(source) = self else {
+            return false;
+        };
+        let mut kinds = names.iter().map(|name| source.kind(name, cols));
+        let Some(Some(first)) = kinds.next() else {
+            return false;
+        };
+        kinds.all(|kind| kind == Some(first))
+    }
+
+    /// The blocks of `name`, a `rows × cols` matrix, on `device`, where there
+    /// are any.
+    fn blocks(
+        self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        device: &Device,
+    ) -> Option<Param<Tensor<1, Int>>> {
+        let Weights::Blocks(source) = self else {
+            return None;
+        };
+        let (_, data) = source.blocks(name, rows, cols)?;
+        let blocks = Tensor::<1, Int>::from_data(data, (device, DType::U32));
+        Some(Param::initialized(ParamId::new(), blocks))
+    }
+}
+
+/// A bias-free linear layer whose weight is dense or blocks.
+#[derive(Module, Debug)]
+pub struct QLinear {
+    /// The dense weight, as [`Linear`] keeps it; its checkpoint name is the
+    /// layer's own `weight`.
+    dense: Option<Linear>,
+    blocks: Option<Param<Tensor<1, Int>>>,
+    d_input: usize,
+    d_output: usize,
+}
+
+impl QLinear {
+    /// The layer `config` describes, its weight the checkpoint's tensor `name`
+    /// as blocks where `weights` has them.
+    pub fn init(config: &LinearConfig, name: &str, weights: Weights<'_>, device: &Device) -> Self {
+        assert!(!config.bias, "the projections here have no bias");
+        let blocks = weights.blocks(name, config.d_output, config.d_input, device);
+        Self {
+            dense: blocks.is_none().then(|| config.init(device)),
+            blocks,
+            d_input: config.d_input,
+            d_output: config.d_output,
+        }
+    }
+
+    /// A layer with no weight at all, standing in for one whose blocks a
+    /// [`QFused`] holds.
+    pub fn absent(d_input: usize, d_output: usize) -> Self {
+        Self {
+            dense: None,
+            blocks: None,
+            d_input,
+            d_output,
+        }
+    }
+
+    /// Whether the weight is blocks.
+    pub fn is_blocks(&self) -> bool {
+        self.blocks.is_some()
+    }
+
+    /// `xs` (…, `d_input`) times the weight's transpose: (…, `d_output`).
+    pub fn forward<const D: usize>(&self, xs: Tensor<D>) -> Tensor<D> {
+        let Some(blocks) = &self.blocks else {
+            return self
+                .dense
+                .as_ref()
+                .expect("a dense layer has its weight")
+                .forward(xs);
+        };
+        let dims = xs.dims();
+        let rows: usize = dims[..D - 1].iter().product();
+        let xs = xs.reshape([rows, self.d_input]);
+        let out = if rows == 1 {
+            burn_kquant::matvec(xs, blocks.val(), self.d_output)
+        } else if Prefill::get() == Prefill::Matmul {
+            burn_kquant::matmul(xs, blocks.val(), self.d_output)
+        } else {
+            // A prefill: the whole matrix, unpacked into a scratch the matmul
+            // reads column-major, as it reads a dense weight on a GPU.
+            let dtype = xs.dtype();
+            let weight =
+                burn_kquant::dequantize_all(blocks.val(), self.d_output, self.d_input, dtype);
+            xs.matmul(weight.transpose())
+        };
+        let mut shape = dims;
+        shape[D - 1] = self.d_output;
+        out.reshape(shape)
+    }
+
+    /// `silu(gate) * up` times the weight's transpose, given `gate_up` (1, 1,
+    /// 2 · `d_input`), the gate then the up projection, in one kernel: `None`
+    /// unless the weight is blocks and `gate_up` one row.
+    pub fn forward_gated(&self, gate_up: Tensor<3>) -> Option<Tensor<3>> {
+        let blocks = self.blocks.as_ref()?;
+        let [b, l, width] = gate_up.dims();
+        if b * l != 1 || width != 2 * self.d_input {
+            return None;
+        }
+        let out =
+            burn_kquant::matvec_gated(gate_up.reshape([1, width]), blocks.val(), self.d_output);
+        Some(out.reshape([1, 1, self.d_output]))
+    }
+}
+
+/// Bias-free projections of one input whose weights are blocks of one kind,
+/// kept as one matrix, their rows one after the other: a decoding step runs
+/// one matvec for all of them, and each output row is computed exactly as its
+/// own layer computes it. A prefill runs one product by all of them too, or,
+/// with [`Prefill::Unpack`], unpacks and multiplies each projection on its own.
+#[derive(Module, Debug)]
+pub struct QFused {
+    blocks: Param<Tensor<1, Int>>,
+    d_input: usize,
+    /// The output width of each projection, in order.
+    parts: Vec<usize>,
+}
+
+impl QFused {
+    /// The checkpoint's tensors `names`, `parts[i]` × `d_input` each, as one
+    /// matrix: `None` unless `weights` has them all as blocks of one kind.
+    ///
+    /// Asks the source for every tensor, so the caller checks
+    /// [`Weights::same_kind`] first.
+    pub fn init(
+        names: &[String],
+        d_input: usize,
+        parts: &[usize],
+        weights: Weights<'_>,
+        device: &Device,
+    ) -> Option<Self> {
+        let Weights::Blocks(source) = weights else {
+            return None;
+        };
+        let mut words = Vec::new();
+        let mut kind = None;
+        for (name, &rows) in names.iter().zip(parts) {
+            let (k, part) = source.blocks(name, rows, d_input)?;
+            if *kind.get_or_insert(k) != k {
+                return None;
+            }
+            words.extend(part.try_into_vec::<u32>().ok()?);
+        }
+        let len = words.len();
+        let blocks =
+            Tensor::<1, Int>::from_data(TensorData::new(words, [len]), (device, DType::U32));
+        Some(Self {
+            blocks: Param::initialized(ParamId::new(), blocks),
+            d_input,
+            parts: parts.to_vec(),
+        })
+    }
+
+    /// All the projections of `xs` (1, 1, `d_input`), side by side: (1, 1, Σ
+    /// `parts`). `None` for more than one row.
+    pub fn forward_row(&self, xs: Tensor<3>) -> Option<Tensor<3>> {
+        let [b, l, _] = xs.dims();
+        if b * l != 1 {
+            return None;
+        }
+        let total: usize = self.parts.iter().sum();
+        Some(
+            burn_kquant::matvec(xs.reshape([1, self.d_input]), self.blocks.val(), total)
+                .reshape([1, 1, total]),
+        )
+    }
+
+    /// Each projection of `xs` (…, `d_input`): (…, `parts[i]`).
+    pub fn forward<const D: usize>(&self, xs: Tensor<D>) -> Vec<Tensor<D>> {
+        let dims = xs.dims();
+        let rows: usize = dims[..D - 1].iter().product();
+        let xs = xs.reshape([rows, self.d_input]);
+        let total: usize = self.parts.iter().sum();
+        let shape = |width: usize| {
+            let mut shape = dims;
+            shape[D - 1] = width;
+            shape
+        };
+        if rows == 1 {
+            let out = burn_kquant::matvec(xs, self.blocks.val(), total);
+            let mut start = 0;
+            return self
+                .parts
+                .iter()
+                .map(|&width| {
+                    let part = out.clone().narrow(1, start, width).reshape(shape(width));
+                    start += width;
+                    part
+                })
+                .collect();
+        }
+        if Prefill::get() == Prefill::Matmul {
+            let out = burn_kquant::matmul(xs, self.blocks.val(), total);
+            let mut start = 0;
+            return self
+                .parts
+                .iter()
+                .map(|&width| {
+                    let part = out.clone().narrow(1, start, width).reshape(shape(width));
+                    start += width;
+                    part
+                })
+                .collect();
+        }
+        let words_per_row = self.blocks.val().dims()[0] / total;
+        let dtype = xs.dtype();
+        let mut start = 0;
+        self.parts
+            .iter()
+            .map(|&width| {
+                let blocks =
+                    self.blocks
+                        .val()
+                        .narrow(0, start * words_per_row, width * words_per_row);
+                start += width;
+                let weight = burn_kquant::dequantize_all(blocks, width, self.d_input, dtype);
+                xs.clone().matmul(weight.transpose()).reshape(shape(width))
+            })
+            .collect()
+    }
+}
+
+/// How a prefill, more than one row, multiplies by the blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefill {
+    /// `burn_kquant::matmul`: cubek's product by the blocks, which decodes
+    /// them a stage at a time into shared memory beside the activations. Up
+    /// to 8 rows it unpacks instead, which is the faster there.
+    Matmul,
+    /// The whole matrix unpacked into a scratch in the activations' type, then
+    /// Burn's tuned matmul: the prefill before the product existed.
+    Unpack,
+}
+
+impl Prefill {
+    /// What `QWEN_ASR_PREFILL` says, `matmul` or `unpack`; [`Self::Matmul`]
+    /// when it is unset or says neither. Read once.
+    pub fn get() -> Self {
+        static PREFILL: std::sync::OnceLock<Prefill> = std::sync::OnceLock::new();
+        *PREFILL.get_or_init(
+            || match std::env::var("QWEN_ASR_PREFILL").as_deref().map(str::trim) {
+                Ok("unpack") => Self::Unpack,
+                Ok("" | "matmul") | Err(_) => Self::Matmul,
+                Ok(other) => {
+                    log::warn!("QWEN_ASR_PREFILL={other:?} names no prefill; using matmul");
+                    Self::Matmul
+                }
+            },
+        )
+    }
+}

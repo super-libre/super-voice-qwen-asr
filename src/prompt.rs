@@ -231,6 +231,31 @@ pub fn parse_answer(raw: &str, language: Language) -> String {
     }
 }
 
+/// Where [`parse_answer`]'s text lies in `raw`, as a byte range, so that
+/// words can be traced back to the tokens they were decoded from: `None` when
+/// the text is not a slice of `raw`, because [`fix_repetitions`] cut it back.
+#[must_use]
+pub fn answer_span(raw: &str, language: Language) -> Option<std::ops::Range<usize>> {
+    let start = raw.len() - raw.trim_start().len();
+    let s = raw.trim();
+    if s.is_empty() {
+        return Some(start..start);
+    }
+    if fix_repetitions(s, 20) != s {
+        return None;
+    }
+    let (from, text) = match language {
+        Language::Forced(_) => (start, s),
+        Language::Detect => match s.split_once(ASR_TEXT_TAG) {
+            Some((before, after)) => (start + before.len() + ASR_TEXT_TAG.len(), after),
+            None => (start, s),
+        },
+    };
+    let lead = text.len() - text.trim_start().len();
+    let from = from + lead;
+    Some(from..from + text.trim().len())
+}
+
 /// What of an answer still being written can be shown: the text so far, once
 /// the model is past its language tag, less a trailing partial character.
 ///
@@ -319,6 +344,26 @@ fn fix_pattern_repeats(s: &[char], threshold: usize, max_len: usize) -> Vec<char
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_answer_span_is_where_the_parsed_text_lies() {
+        let cases = [
+            (
+                "  language English<asr_text> Hello there. ",
+                Language::Detect,
+            ),
+            ("language None<asr_text>", Language::Detect),
+            ("no tag at all ", Language::Detect),
+            (" Forced text.", Language::Forced("English")),
+            ("", Language::Detect),
+        ];
+        for (raw, language) in cases {
+            let span = answer_span(raw, language).unwrap();
+            assert_eq!(&raw[span], parse_answer(raw, language), "{raw:?}");
+        }
+        let looped = format!("language English<asr_text>{}", "la ".repeat(40));
+        assert_eq!(answer_span(&looped, Language::Detect), None);
+    }
 
     /// The directory holding the tokenizer files, when present: the checkpoint
     /// downloaded for the parity check, or what `just fetch-tokenizer` puts in

@@ -268,10 +268,7 @@ pub fn select_device(requested: Option<&str>) -> (Device, &'static str) {
         not(feature = "vulkan"),
         feature = "metal"
     ))]
-    return (
-        Device::metal(burn::prelude::DeviceKind::DefaultDevice),
-        BUILT_FOR,
-    );
+    return (Device::metal(), BUILT_FOR);
     #[cfg(all(
         not(feature = "cuda"),
         not(feature = "rocm"),

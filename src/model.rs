@@ -833,6 +833,13 @@ impl QwenAsr {
             CACHE_DIR.get().map(PathBuf::as_path),
         )
         .map_err(|e| anyhow!("building the model from {}: {e}", dir.display()))?;
+        // The uploads went through staging buffers, which the runtime hands
+        // back only once the device has caught up with them: synced here, they
+        // are gone before the warm-up puts its working memory on top.
+        if let Err(e) = device.sync() {
+            log::warn!("syncing the device after uploading the weights failed: {e:?}");
+        }
+        device.memory_cleanup();
         log::info!("mapped the weights in {:.1?}", started.elapsed());
         crate::vram::report(&device, "weights loaded", false);
 

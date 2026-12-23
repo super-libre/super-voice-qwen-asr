@@ -71,7 +71,7 @@ use burn_store::{
 
 use crate::qwen3::config::{Config, TextConfig};
 use crate::qwen3::encoder::{AudioEncoder, AudioTower};
-use crate::qwen3::kquant::{QLinear, TokenTable, Weights, ZeroBlocks};
+use crate::qwen3::kquant::{self, QLinear, TokenTable, Weights, ZeroBlocks};
 use crate::qwen3::transformer::{Transformer, TransformerState};
 use crate::qwen3::{Kernels, Precision, Taps};
 
@@ -273,6 +273,9 @@ fn load_gguf(
         "took {} of the decoder's matrices as the GGUF's blocks",
         blocks.len()
     );
+    if precision.any_blocks() {
+        model = kquant::pack_blocks(model, device);
+    }
     // The files carry the table twice, the embedding in Q4_K and the head in
     // Q6_K. The head's is the finer of the two, and one copy is enough.
     let skip = model.thinker.model.embed_tokens.is_tied().then_some(EMBED);
@@ -289,6 +292,9 @@ fn load_gguf(
             .retain(|(path, _)| !path.ends_with(".blocks"));
     }
     crate::qwen3::check_shards(&[result])?;
+    if precision.any_blocks() {
+        model = kquant::pack_dense(model, device);
+    }
     Ok(model)
 }
 
@@ -575,13 +581,21 @@ impl Qwen3Asr {
             thinker:
                 Thinker {
                     audio_tower,
-                    model: mut text,
+                    model: text,
                     lm_head,
                 },
         } = model;
-        text.transformer.pack();
+        // What the model derives from its weights lives as long as they do, so
+        // it goes where they go: in the dynamic pools each would keep a page
+        // from going back to the driver.
+        let (audio, text) =
+            device.memory_persistent_allocations((audio_tower, text), |(audio, mut text)| {
+                text.transformer.pack();
+                let cfg = &cfg.thinker_config.audio_config;
+                (AudioTower::new(audio, cfg, dtype, device), text)
+            });
         Self {
-            audio: AudioTower::new(audio_tower, &cfg.thinker_config.audio_config, dtype, device),
+            audio,
             text,
             lm_head,
             decoder: None,

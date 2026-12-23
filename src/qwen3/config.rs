@@ -114,6 +114,9 @@ pub struct TextConfig {
     pub attention_bias: bool,
     #[serde(default)]
     pub rope_scaling: Option<RopeScaling>,
+    /// Whether the token embedding and the output head are one table.
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

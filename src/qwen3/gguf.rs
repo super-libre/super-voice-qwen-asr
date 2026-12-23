@@ -11,8 +11,11 @@
 //! is applied, into the type the model computes in, by the same store path a
 //! safetensors checkpoint takes, under the checkpoint's own names.
 //!
-//! The token embedding is `Q4_K` in such a file, where the safetensors path
-//! keeps it bf16; it is dequantized into the dense table the model has.
+//! The token embedding is in such a file a second time, in `Q4_K`, though the
+//! checkpoints tie it to the output head. Where the head is kept as blocks the
+//! model reads the embedding from those ([`super::kquant::TokenTable`]), and
+//! the second copy is left in the file; elsewhere it is dequantized into the
+//! dense table the model has.
 //!
 //! Where the model keeps no blocks — the CPU build, or `QWEN_ASR_WEIGHTS=dense`
 //! — the decoder's matrices are dequantized too, so the CPU computes in f32
@@ -31,7 +34,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use burn::prelude::*;
 use burn::tensor::{DType, Shape, TensorData, bf16, f16};
@@ -179,6 +182,7 @@ fn ignored(gguf: &str) -> bool {
 /// The files, with the blocks they hold found by the checkpoint's names.
 pub struct GgufSource {
     blocks: GgufBlocks,
+    read: Arc<AtomicU64>,
 }
 
 impl GgufSource {
@@ -211,6 +215,7 @@ impl GgufSource {
         let names = Box::new(|name: &str| gguf_name(name).map(|n| (n, RowOrder::AsStored)));
         Ok(Self {
             blocks: GgufBlocks::new(gguf, names).with_read_counter(Arc::clone(read)),
+            read: Arc::clone(read),
         })
     }
 
@@ -226,11 +231,16 @@ impl GgufSource {
 
     /// Every tensor the model takes dense, under the checkpoint's name and
     /// shape, to be dequantized into `dtype` as it is applied: all of the
-    /// files' tensors but those in `taken` and the ignored ones.
+    /// files' tensors but those in `taken`, the ignored ones, and those of
+    /// `skip`, which are only counted as read.
     ///
     /// # Errors
     /// If the files hold a tensor this port has no name for.
-    pub fn dense_tensors(self: &Arc<Self>, dtype: DType) -> Result<Vec<StoreTensor>, String> {
+    pub fn dense_tensors(
+        self: &Arc<Self>,
+        dtype: DType,
+        skip: &[&str],
+    ) -> Result<Vec<StoreTensor>, String> {
         let taken = self.taken();
         let gguf = self.blocks.gguf();
         let mut tensors = Vec::new();
@@ -240,10 +250,16 @@ impl GgufSource {
             }
             let checkpoint = checkpoint_name(name)
                 .ok_or_else(|| format!("the GGUF tensor {name} belongs to no parameter"))?;
+            let info = gguf.tensor(name).expect("listed");
+            if skip.contains(&checkpoint.as_str()) {
+                let (values, bytes) = info.ggml_type.block().unwrap_or((1, 0));
+                self.read
+                    .fetch_add((info.elements() / values * bytes) as u64, Ordering::Relaxed);
+                continue;
+            }
             if taken.contains(&checkpoint) {
                 continue;
             }
-            let info = gguf.tensor(name).expect("listed");
             // A bias is a vector, whatever trailing dimensions llama.cpp gave it.
             let shape = if checkpoint
                 .rsplit_once('.')

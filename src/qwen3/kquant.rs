@@ -29,7 +29,7 @@
 //! `….q_proj.dense.weight` ([`super::model`]'s remapper).
 
 use burn::module::{Param, ParamId};
-use burn::nn::{Linear, LinearConfig};
+use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
 use burn::prelude::*;
 use burn::tensor::{DType, TensorData};
 use burn_kquant::BlockKind;
@@ -325,6 +325,58 @@ impl QFused {
     }
 }
 
+/// The token embedding: a dense table, or none of its own where the output
+/// head it is tied to is kept as blocks, whose rows it then reads.
+#[derive(Module, Debug)]
+pub struct TokenTable {
+    dense: Option<Embedding>,
+    vocab: usize,
+    hidden: usize,
+}
+
+impl TokenTable {
+    /// A dense table, which the store fills.
+    pub fn dense(vocab: usize, hidden: usize, device: &Device) -> Self {
+        Self {
+            dense: Some(EmbeddingConfig::new(vocab, hidden).init(device)),
+            vocab,
+            hidden,
+        }
+    }
+
+    /// No table of its own: the output head's blocks.
+    pub fn tied(vocab: usize, hidden: usize) -> Self {
+        Self {
+            dense: None,
+            vocab,
+            hidden,
+        }
+    }
+
+    /// Whether it has no table of its own.
+    pub fn is_tied(&self) -> bool {
+        self.dense.is_none()
+    }
+
+    /// The rows of `ids` (B, L): (B, L, hidden), in `dtype` where they are
+    /// `head`'s, the output head's.
+    pub fn forward(&self, ids: Tensor<2, Int>, head: &QLinear, dtype: DType) -> Tensor<3> {
+        if let Some(dense) = &self.dense {
+            return dense.forward(ids);
+        }
+        let blocks = head.blocks.as_ref().expect("a tied head is kept as blocks");
+        let [b, l] = ids.dims();
+        burn_kquant::dequantize_rows(
+            blocks.val(),
+            ids.reshape([b * l]),
+            self.vocab,
+            self.hidden,
+            dtype,
+        )
+        .reshape([b, l, self.hidden])
+    }
+}
+
 /// How a prefill, more than one row, multiplies by the blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prefill {
@@ -352,5 +404,51 @@ impl Prefill {
                 }
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32s<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
+        let data = tensor.into_data().convert::<f32>();
+        data.try_into_vec().unwrap()
+    }
+
+    /// The rows a tied table reads from the output head's blocks are the rows
+    /// the host dequantizes.
+    #[test]
+    fn a_tied_table_gives_the_rows_the_host_does() {
+        let device = crate::qwen3::test_device();
+        if !burn_kquant::available(&device) {
+            return;
+        }
+        let (vocab, hidden) = (12, 512);
+        #[allow(clippy::cast_precision_loss)]
+        let values: Vec<f32> = (0..vocab * hidden)
+            .map(|i| ((i * 37 % 1009) as f32 / 500.0 - 1.0).sin())
+            .collect();
+        let bytes = burn_kquant::quantize(BlockKind::Q6K, &values);
+        let want = burn_kquant::dequantize(BlockKind::Q6K, &bytes);
+        let words = burn_kquant::repack(BlockKind::Q6K, &bytes);
+        let len = words.len();
+        let blocks = Tensor::from_data(TensorData::new(words, [len]), (&device, DType::U32));
+        let blocks = Param::initialized(ParamId::new(), blocks);
+        let mut head = QLinear::absent(hidden, vocab);
+        head.blocks = Some(blocks);
+        let table = TokenTable::tied(vocab, hidden);
+        let ids = [7usize, 0, 11];
+        #[allow(clippy::cast_possible_wrap)]
+        let tensor = Tensor::<2, Int>::from_data(
+            TensorData::new(ids.map(|id| id as i64).to_vec(), [1, 3]),
+            &device,
+        );
+        let got = f32s(table.forward(tensor, &head, DType::F32));
+        for (row, id) in got.chunks(hidden).zip(ids) {
+            for (g, w) in row.iter().zip(&want[id * hidden..]) {
+                assert!((g - w).abs() <= 1e-6 * w.abs().max(1.0), "{g} {w}");
+            }
+        }
     }
 }

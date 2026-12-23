@@ -215,6 +215,11 @@ impl TransformerState {
         }
     }
 
+    /// The type the cache holds.
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
     /// The number of positions the cache holds.
     pub fn capacity(&self) -> usize {
         self.cache.kv.dims()[2]
@@ -880,6 +885,7 @@ mod tests {
             rope_theta: 10_000.0,
             attention_bias: false,
             rope_scaling: None,
+            tie_word_embeddings: false,
         }
     }
 

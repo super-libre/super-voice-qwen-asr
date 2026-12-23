@@ -62,7 +62,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use burn::module::{ModuleMapper, Param};
-use burn::nn::{Embedding, EmbeddingConfig};
 use burn::prelude::*;
 use burn::tensor::{DType, Graph, IndexingUpdateOp, bf16, capture, f16};
 use burn_std::RuntimeKind;
@@ -72,12 +71,15 @@ use burn_store::{
 
 use crate::qwen3::config::{Config, TextConfig};
 use crate::qwen3::encoder::{AudioEncoder, AudioTower};
-use crate::qwen3::kquant::{QLinear, Weights, ZeroBlocks};
+use crate::qwen3::kquant::{QLinear, TokenTable, Weights, ZeroBlocks};
 use crate::qwen3::transformer::{Transformer, TransformerState};
 use crate::qwen3::{Kernels, Precision, Taps};
 
 /// The checkpoint's output head.
 pub const HEAD: &str = "thinker.lm_head.weight";
+
+/// The checkpoint's token embedding.
+pub const EMBED: &str = "thinker.model.embed_tokens.weight";
 
 /// What the checkpoint's decoder layers are named after: layer `i`'s query
 /// projection is `{LAYERS}{i}.self_attn.q_proj.weight`.
@@ -85,7 +87,7 @@ pub const LAYERS: &str = "thinker.model.layers.";
 
 #[derive(Module, Debug)]
 struct TextModel {
-    embed_tokens: Embedding,
+    embed_tokens: TokenTable,
     transformer: Transformer,
 }
 
@@ -104,20 +106,32 @@ struct Model {
 
 impl Model {
     /// The model `cfg` describes, its decoder's projections and head kept as
-    /// `weights` says, running `kernels`.
-    fn init(cfg: &Config, weights: Weights<'_>, kernels: Kernels, device: &Device) -> Self {
+    /// `weights` says, running `kernels`. With `tied`, a head kept as blocks
+    /// is the token embedding too.
+    fn init(
+        cfg: &Config,
+        weights: Weights<'_>,
+        kernels: Kernels,
+        tied: bool,
+        device: &Device,
+    ) -> Self {
         let text = &cfg.thinker_config.text_config;
         let head =
             crate::qwen3::linear_config(text.hidden_size, text.vocab_size, device).with_bias(false);
+        let lm_head = QLinear::init(&head, HEAD, weights, device);
+        let embed_tokens = if tied && lm_head.is_blocks() {
+            TokenTable::tied(text.vocab_size, text.hidden_size)
+        } else {
+            TokenTable::dense(text.vocab_size, text.hidden_size, device)
+        };
         Self {
             thinker: Thinker {
                 audio_tower: AudioEncoder::init(&cfg.thinker_config.audio_config, device),
                 model: TextModel {
-                    embed_tokens: EmbeddingConfig::new(text.vocab_size, text.hidden_size)
-                        .init(device),
+                    embed_tokens,
                     transformer: Transformer::init(text, LAYERS, weights, kernels, device),
                 },
-                lm_head: QLinear::init(&head, HEAD, weights, device),
+                lm_head,
             },
         }
     }
@@ -134,8 +148,8 @@ fn remapper() -> Result<KeyRemapper, String> {
             "$1.dense.weight".to_string(),
         ),
         (
-            r"^thinker\.lm_head\.weight$".to_string(),
-            "thinker.lm_head.dense.weight".to_string(),
+            r"^thinker\.(lm_head|model\.embed_tokens)\.weight$".to_string(),
+            "thinker.$1.dense.weight".to_string(),
         ),
         (
             r"^thinker\.model\.(layers|norm)\.".to_string(),
@@ -249,7 +263,8 @@ fn load_gguf(
     } else {
         Weights::Dense
     };
-    let mut model = Model::init(cfg, weights, kernels, device);
+    let tied = cfg.thinker_config.text_config.tie_word_embeddings;
+    let mut model = Model::init(cfg, weights, kernels, tied, device);
     if let Some(error) = source.error() {
         return Err(format!("reading the decoder's blocks: {error}"));
     }
@@ -258,7 +273,10 @@ fn load_gguf(
         "took {} of the decoder's matrices as the GGUF's blocks",
         blocks.len()
     );
-    let tensors = source.dense_tensors(dtype)?;
+    // The files carry the table twice, the embedding in Q4_K and the head in
+    // Q6_K. The head's is the finer of the two, and one copy is enough.
+    let skip = model.thinker.model.embed_tokens.is_tied().then_some(EMBED);
+    let tensors = source.dense_tensors(dtype, skip.as_slice())?;
     let mut result = crate::qwen3::gguf::apply(
         &mut model,
         tensors,
@@ -540,7 +558,9 @@ impl Qwen3Asr {
         } else {
             Weights::Dense
         };
-        let model = Model::init(cfg, weights, Kernels::Fused, device).map(&mut Zeros { dtype });
+        let tied = cfg.thinker_config.text_config.tie_word_embeddings;
+        let model =
+            Model::init(cfg, weights, Kernels::Fused, tied, device).map(&mut Zeros { dtype });
         Ok(Self::assemble(model, cfg, precision, dtype, device))
     }
 
@@ -590,7 +610,7 @@ impl Qwen3Asr {
             return load_gguf(cfg, weights, dtype, device, read, precision, kernels);
         }
         if !precision.any_blocks() {
-            let model = Model::init(cfg, Weights::Dense, kernels, device);
+            let model = Model::init(cfg, Weights::Dense, kernels, false, device);
             return load_shards(model, weights, dtype, device, read, &[]);
         }
         let layers = cfg.thinker_config.text_config.num_hidden_layers;
@@ -616,7 +636,7 @@ impl Qwen3Asr {
             );
             quantizer = quantizer.with_cache(cache);
         }
-        let model = Model::init(cfg, Weights::Blocks(&quantizer), kernels, device);
+        let model = Model::init(cfg, Weights::Blocks(&quantizer), kernels, false, device);
         if let Some(error) = quantizer.error() {
             return Err(format!("quantizing the decoder: {error}"));
         }
@@ -674,7 +694,9 @@ impl Qwen3Asr {
         let len = ids.len();
         let ids: Vec<i64> = ids.iter().map(|&id| i64::from(id)).collect();
         let ids = Tensor::<2, Int>::from_data(TensorData::new(ids, [1, len]), &self.device);
-        self.text.embed_tokens.forward(ids)
+        self.text
+            .embed_tokens
+            .forward(ids, &self.lm_head, self.dtype)
     }
 
     /// The prompt's embeddings, (1, L, hidden): the text before the audio,
@@ -1082,11 +1104,12 @@ fn capture_step(
     let text = text.clone();
     let lm_head = lm_head.clone();
     let state = Rc::clone(state);
+    let dtype = state.borrow().transformer.dtype();
     let mut run: Box<dyn FnMut() -> StepOutput> = Box::new(move || {
         let state = &*state.borrow();
         let token = state.inputs.clone().narrow(0, 0, 1).reshape([1, 1]);
         let pos = state.inputs.clone().narrow(0, 1, 1);
-        let xs = text.embed_tokens.forward(token);
+        let xs = text.embed_tokens.forward(token, &lm_head, dtype);
         let (hidden, kv) = text
             .transformer
             .forward_at(xs, &pos, &state.transformer, window);

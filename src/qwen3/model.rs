@@ -278,8 +278,14 @@ fn load_gguf(
     }
     // The files carry the table twice, the embedding in Q4_K and the head in
     // Q6_K. The head's is the finer of the two, and one copy is enough.
-    let skip = model.thinker.model.embed_tokens.is_tied().then_some(EMBED);
-    let tensors = source.dense_tensors(dtype, skip.as_slice())?;
+    let tied = model.thinker.model.embed_tokens.is_tied().then_some(EMBED);
+    let eight_bit = if precision.any_blocks() {
+        source.take_eight_bit(&mut model.thinker.audio_tower, device)?
+    } else {
+        Vec::new()
+    };
+    let skip: Vec<&str> = eight_bit.iter().map(String::as_str).chain(tied).collect();
+    let tensors = source.dense_tensors(dtype, &skip)?;
     let mut result = crate::qwen3::gguf::apply(
         &mut model,
         tensors,
@@ -291,6 +297,7 @@ fn load_gguf(
             .missing
             .retain(|(path, _)| !path.ends_with(".blocks"));
     }
+    result.missing.retain(|(path, _)| !eight_bit.contains(path));
     crate::qwen3::check_shards(&[result])?;
     if precision.any_blocks() {
         model = kquant::pack_dense(model, device);

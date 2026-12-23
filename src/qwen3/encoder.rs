@@ -15,6 +15,7 @@
 //! one batch: every full window is the same shape, and only the last one,
 //! shorter, runs on its own.
 
+use burn::module::Param;
 use burn::nn::conv::{Conv2d, Conv2dConfig};
 use burn::nn::{LayerNorm, LayerNormConfig, Linear, PaddingConfig2d};
 use burn::prelude::*;
@@ -32,6 +33,26 @@ use crate::qwen3::config::{Activation, AudioEncoderConfig, conv_out_len};
 /// request's peak, in the same time but for 1 to 2% on minutes of audio. One
 /// saves 13 MiB more at most, and takes 3 to 4% longer on an AMD BC-250.
 const CONV_CHUNKS: usize = 2;
+
+/// What the checkpoint names the audio tower's tensors after.
+pub const TOWER: &str = "thinker.audio_tower.";
+
+/// What `linear` makes of `xs`. A weight held in 8 bits is unpacked for this
+/// one product, into a scratch of the type of `xs`: 2 to 3 ms a request on an
+/// AMD BC-250, whatever the length of the audio. Multiplying by the 8-bit
+/// values themselves gives the same words, but takes that GPU 270 ms longer
+/// from the second attention window on, and 8 s longer over seven minutes of
+/// audio: it has no matrix instructions, and Burn's kernels for packed weights
+/// need them.
+fn product<const D: usize>(linear: &Linear, xs: Tensor<D>) -> Tensor<D> {
+    let weight = linear.weight.val();
+    if !matches!(weight.dtype(), DType::QFloat(_)) {
+        return linear.forward(xs);
+    }
+    // Held transposed over the rows it was packed in.
+    let weight = weight.transpose().dequantize().cast(xs.dtype()).transpose();
+    burn::tensor::module::linear(xs, weight, linear.bias.as_ref().map(Param::val))
+}
 
 /// Multi-head self-attention over one window, with biases on every
 /// projection. No mask: a frame attends to its whole window, both ways.
@@ -68,9 +89,9 @@ impl EncoderAttention {
             xs.reshape([w, l, self.num_heads, self.head_dim])
                 .swap_dims(1, 2)
         };
-        let q = split(self.q_proj.forward(xs.clone()));
-        let k = split(self.k_proj.forward(xs.clone()));
-        let v = split(self.v_proj.forward(xs));
+        let q = split(product(&self.q_proj, xs.clone()));
+        let k = split(product(&self.k_proj, xs.clone()));
+        let v = split(product(&self.v_proj, xs));
         let options = AttentionModuleOptions {
             scale: None,
             softcap: None,
@@ -80,7 +101,7 @@ impl EncoderAttention {
         let out = attention(q, k, v, None, bias.cloned(), None, options)
             .swap_dims(1, 2)
             .reshape([w, l, d]);
-        self.out_proj.forward(out)
+        product(&self.out_proj, out)
     }
 }
 
@@ -116,9 +137,8 @@ impl EncoderLayer {
             .forward(self.self_attn_layer_norm.forward(xs.clone()), bias);
         let xs = xs + hidden;
         let hidden = self.final_layer_norm.forward(xs.clone());
-        let hidden = self
-            .fc2
-            .forward(self.activation.forward(self.fc1.forward(hidden)));
+        let hidden = self.activation.forward(product(&self.fc1, hidden));
+        let hidden = product(&self.fc2, hidden);
         xs + hidden
     }
 }
@@ -147,6 +167,29 @@ impl AudioEncoder {
         self.layers
             .first()
             .map_or(1, |layer| layer.self_attn.num_heads)
+    }
+
+    /// The linear layers, each under its checkpoint name without `.weight`.
+    pub fn linears_mut(&mut self) -> Vec<(String, &mut Linear)> {
+        let mut linears = vec![
+            (format!("{TOWER}conv_out"), &mut self.conv_out),
+            (format!("{TOWER}proj1"), &mut self.proj1),
+            (format!("{TOWER}proj2"), &mut self.proj2),
+        ];
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            let attn = &mut layer.self_attn;
+            for (name, linear) in [
+                ("self_attn.q_proj", &mut attn.q_proj),
+                ("self_attn.k_proj", &mut attn.k_proj),
+                ("self_attn.v_proj", &mut attn.v_proj),
+                ("self_attn.out_proj", &mut attn.out_proj),
+                ("fc1", &mut layer.fc1),
+                ("fc2", &mut layer.fc2),
+            ] {
+                linears.push((format!("{TOWER}layers.{i}.{name}"), linear));
+            }
+        }
+        linears
     }
 
     pub fn init(cfg: &AudioEncoderConfig, device: &Device) -> Self {
@@ -332,11 +375,11 @@ impl AudioTower {
         if taps.is_on() {
             taps.record("enc.ln_post", &hidden.clone().narrow(0, 0, len));
         }
-        let hidden = encoder.proj1.forward(hidden);
+        let hidden = product(&encoder.proj1, hidden);
         if taps.is_on() {
             taps.record("enc.proj1", &hidden.clone().narrow(0, 0, len));
         }
-        let hidden = encoder.proj2.forward(act.forward(hidden)).narrow(0, 0, len);
+        let hidden = product(&encoder.proj2, act.forward(hidden)).narrow(0, 0, len);
         taps.record("enc.proj2", &hidden);
         hidden
     }
@@ -377,7 +420,7 @@ impl AudioTower {
                 // order `conv_out` was trained on.
                 let [n, c, f, t] = xs.dims();
                 let xs = xs.permute([0, 3, 1, 2]).reshape([n, t, c * f]);
-                encoder.conv_out.forward(xs)
+                product(&encoder.conv_out, xs)
             })
             .collect();
         if taps.is_on() {

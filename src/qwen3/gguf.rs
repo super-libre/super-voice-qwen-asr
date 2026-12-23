@@ -36,13 +36,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use burn::module::{Param, ParamId};
 use burn::prelude::*;
-use burn::tensor::{DType, Shape, TensorData, bf16, f16};
+use burn::tensor::quantization::{BlockScale, QuantScheme, QuantStore, QuantValue, ScaleDtype};
+use burn::tensor::{Bytes, DType, Shape, TensorData, bf16, f16};
 use burn_kquant::BlockKind;
-use burn_kquant::gguf::{Dense, Gguf, GgufBlocks, RowOrder};
+use burn_kquant::gguf::{Dense, GgmlType, Gguf, GgufBlocks, RowOrder, TensorInfo};
 use burn_store::burn_pack::Error as PackError;
 use burn_store::{FloatCastAdapter, ModuleAdapter, ModuleSnapshot, StoreTensor, bridge};
 
+use crate::qwen3::encoder::AudioEncoder;
 use crate::qwen3::kquant::BlockSource;
 
 /// The GGUF tensor of the checkpoint's tensor `name`, `None` for one the files
@@ -229,6 +232,44 @@ impl GgufSource {
         self.blocks.taken()
     }
 
+    /// Keeps the audio tower's matrices the files hold in `Q8_0` as they are, a
+    /// signed byte a value and a half-precision scale for every 32, where the
+    /// model would hold them dense, and returns their names. The encoder
+    /// unpacks such a weight for each product.
+    ///
+    /// # Errors
+    /// If a matrix cannot be read.
+    pub fn take_eight_bit(
+        &self,
+        encoder: &mut AudioEncoder,
+        device: &Device,
+    ) -> Result<Vec<String>, String> {
+        let gguf = self.blocks.gguf();
+        let mut taken = Vec::new();
+        for (name, linear) in encoder.linears_mut() {
+            let name = format!("{name}.weight");
+            let Some(stored) = gguf_name(&name) else {
+                continue;
+            };
+            let eight_bit = |t: &TensorInfo| t.ggml_type == GgmlType::Q8_0;
+            if !gguf.tensor(&stored).is_some_and(eight_bit) {
+                continue;
+            }
+            let (info, bytes) = gguf
+                .bytes(&stored, RowOrder::AsStored)
+                .map_err(|e| format!("reading {stored}: {e}"))?;
+            let weight = eight_bit_data(&bytes, &info.shape)?;
+            // As the store hands a column-major layer its weight: the file's
+            // rows, held transposed.
+            linear.weight = Param::initialized(
+                ParamId::new(),
+                Tensor::<2>::from_data(weight, device).transpose(),
+            );
+            taken.push(name);
+        }
+        Ok(taken)
+    }
+
     /// Every tensor the model takes dense, under the checkpoint's name and
     /// shape, to be dequantized into `dtype` as it is applied: all of the
     /// files' tensors but those in `taken`, the ignored ones, and those of
@@ -299,6 +340,29 @@ impl GgufSource {
     }
 }
 
+/// The `Q8_0` blocks `bytes` of a matrix of `shape` as Burn's quantized data:
+/// the same bytes and scales, the bytes first and then the scales, where the
+/// file alternates them.
+fn eight_bit_data(bytes: &[u8], shape: &[usize]) -> Result<TensorData, String> {
+    let scheme = QuantScheme::new(QuantValue::Q8S, QuantStore::PackedU32(0))
+        .with_levels([BlockScale::per_block([32], ScaleDtype::F16)]);
+    let blocks = bytes.as_chunks::<34>().0;
+    let mut values = Vec::with_capacity(blocks.len() * 32);
+    let mut scales = Vec::with_capacity(blocks.len() * 2);
+    for block in blocks {
+        scales.extend_from_slice(&block[..2]);
+        values.extend_from_slice(&block[2..]);
+    }
+    TensorData::from_quantized_parts(
+        Bytes::from_bytes_vec(values),
+        &scales,
+        None,
+        shape.to_vec(),
+        scheme,
+    )
+    .map_err(|e| format!("8-bit blocks of {shape:?}: {e}"))
+}
+
 /// The checkpoint's tensor `name`, dequantized into `E`, as `shape`.
 fn data<E: Dense + burn::tensor::Element>(
     blocks: &GgufBlocks,
@@ -342,6 +406,43 @@ pub fn apply<M: ModuleSnapshot>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 8-bit matrix the audio tower keeps is the file's: its bytes and
+    /// scales, and on a GPU, whose kernels read them, its values.
+    #[test]
+    fn eight_bit_blocks_keep_the_files_values() {
+        let (rows, cols) = (3, 64);
+        let bytes: Vec<u8> = (0..rows * cols / 32)
+            .flat_map(|block| {
+                #[allow(clippy::cast_precision_loss)]
+                let scale = f16::from_f32(0.01 + block as f32 * 0.003).to_le_bytes();
+                #[allow(clippy::cast_possible_truncation)]
+                scale
+                    .into_iter()
+                    .chain((0..32).map(move |i| (block * 37 + i * 11) as u8))
+            })
+            .collect();
+        let data = eight_bit_data(&bytes, &[rows, cols]).unwrap();
+        assert_eq!(data.shape().as_slice(), [rows, cols]);
+        for (block, values) in bytes.chunks(34).zip(data.bytes().chunks(32)) {
+            assert_eq!(values, &block[2..]);
+        }
+        let device = crate::qwen3::test_device();
+        if !burn_kquant::available(&device) {
+            return;
+        }
+        let mut want = vec![0f32; rows * cols];
+        burn_kquant::gguf::dequantize(GgmlType::Q8_0, &bytes, &mut want);
+        let got = Tensor::<2>::from_data(data, &device).dequantize();
+        let got = got
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .unwrap();
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() <= 1e-6 * w.abs().max(1.0), "{g} {w}");
+        }
+    }
 
     #[test]
     fn every_checkpoint_name_maps_there_and_back() {

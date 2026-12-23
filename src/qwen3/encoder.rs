@@ -25,6 +25,14 @@ use burn::tensor::ops::AttentionModuleOptions;
 use crate::qwen3::Taps;
 use crate::qwen3::config::{Activation, AudioEncoderConfig, conv_out_len};
 
+/// The one-second chunks convolved at once. The first convolution's output is
+/// 6.6 MiB a chunk in half precision and the largest buffer of a request, which
+/// sets the size of the pools' pages: eight at once, a window's worth, held two
+/// pages of 54 MiB for even a second of audio. Two hold about 100 MiB less at a
+/// request's peak, in the same time but for 1 to 2% on minutes of audio. One
+/// saves 13 MiB more at most, and takes 3 to 4% longer on an AMD BC-250.
+const CONV_CHUNKS: usize = 2;
+
 /// Multi-head self-attention over one window, with biases on every
 /// projection. No mask: a frame attends to its whole window, both ways.
 #[derive(Module, Debug)]
@@ -337,22 +345,16 @@ impl AudioTower {
     /// (chunks, 1, bins, `chunk_frames`), into (chunks, 13, `d_model`), of
     /// which the first `real` chunks are audio.
     ///
-    /// Chunks go through an attention window's worth at a time, which only
-    /// bounds memory: the first convolution's output is 3 MB per second of
-    /// audio in half precision. Convolved whole, as the reference's
-    /// `conv_chunksize` of 500 would have it, ninety seconds left the 1.7B
-    /// model's pools 2 GB larger on an RTX 3090 — 7.7 GB against 5.8 — for
-    /// no measurable speed. A window divides every padded chunk count, so
-    /// every group has the same shape, whatever the length of the audio.
+    /// Chunks go through [`CONV_CHUNKS`] at a time, where the reference's
+    /// `conv_chunksize` is 500: it only bounds memory. An attention window's
+    /// chunk count is a multiple of it, and so is every padded one, so every
+    /// group has the same shape, whatever the length of the audio.
     #[allow(clippy::many_single_char_names)]
     fn convolve(&self, padded: &Tensor<4>, real: usize, taps: &mut Taps) -> Tensor<3> {
         let encoder = &self.encoder;
         let act = self.activation();
         let chunks = padded.dims()[0];
-        let group = self
-            .cfg
-            .chunks_per_window()
-            .clamp(1, self.cfg.conv_chunksize.max(1));
+        let group = CONV_CHUNKS.min(self.cfg.conv_chunksize.max(1));
         // Only a recording needs the groups' stages whole; production keeps
         // nothing but each group's output.
         let mut stages: [Vec<Tensor<4>>; 3] = Default::default();

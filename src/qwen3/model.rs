@@ -749,6 +749,7 @@ impl Qwen3Asr {
             }
             read_token(&logits.argmax(0))
         };
+        crate::vram::report(&self.device, &format!("prefill of {padded}"), true);
         let first_token = started.elapsed();
 
         let mut tokens = Vec::new();

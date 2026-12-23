@@ -31,6 +31,7 @@ mod prompt;
 mod qwen3;
 mod server;
 mod transport;
+mod vram;
 mod words;
 
 use std::ffi::OsString;

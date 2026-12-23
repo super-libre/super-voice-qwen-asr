@@ -800,6 +800,7 @@ impl QwenAsr {
             let _ = probe.into_data();
         })
         .map_err(LoadError::DeviceUnavailable)?;
+        crate::vram::report(&device, "device up", false);
 
         let dtype = compute_dtype(&device);
         let precision = Precision::for_device(&device).map_err(|e| anyhow!(e))?;
@@ -833,6 +834,7 @@ impl QwenAsr {
         )
         .map_err(|e| anyhow!("building the model from {}: {e}", dir.display()))?;
         log::info!("mapped the weights in {:.1?}", started.elapsed());
+        crate::vram::report(&device, "weights loaded", false);
 
         let mut model = Self {
             model,
@@ -866,7 +868,9 @@ impl QwenAsr {
         // its peak rounds up to whole pages. Handing the
         // free ones back leaves 0.2 to 0.45 GiB less held after a load, and a
         // longer request takes them again.
-        model.model.device().memory_cleanup();
+        crate::vram::report(&device, "warm-up done", false);
+        device.memory_cleanup();
+        crate::vram::report(&device, "after the warm-up's cleanup", false);
         // What `expected_cache_entries` is calibrated against, on a cold load.
         log::info!(
             "the warm-up wrote {} kernel-cache entries",
@@ -913,6 +917,7 @@ impl QwenAsr {
         let started = std::time::Instant::now();
         if ON_GPU {
             self.model.reserve(RESERVED_POSITIONS);
+            crate::vram::report(self.model.device(), "cache reserved", false);
         }
         // Whether the next rung is the first over the cache a transcription
         // uses: the first of all, or the one after the longest when that runs.
@@ -961,6 +966,11 @@ impl QwenAsr {
                     }
                 }
                 runs.fetch_add(1, Ordering::Relaxed);
+                crate::vram::report(
+                    self.model.device(),
+                    &format!("warm-up of {seconds}s"),
+                    false,
+                );
             }
             if longest {
                 self.model.release_positions(RESERVED_POSITIONS);
@@ -1019,7 +1029,9 @@ impl QwenAsr {
     /// until told otherwise. It takes a few milliseconds, and the next
     /// request takes the pages again.
     pub fn release_memory(&self) {
+        crate::vram::report(self.model.device(), "request done", true);
         self.model.device().memory_cleanup();
+        crate::vram::report(self.model.device(), "after a request's cleanup", true);
     }
 
     /// The `scorer` id the words of this model carry: the weights it runs,
@@ -1080,6 +1092,11 @@ impl QwenAsr {
             let encoded = self
                 .model
                 .encode_audio(&mel, frames, &mut crate::qwen3::Taps::off());
+            crate::vram::report(
+                self.model.device(),
+                &format!("encoder of {frames} frames"),
+                true,
+            );
             let queued = begun.elapsed().saturating_sub(spectrogram);
 
             let Self {

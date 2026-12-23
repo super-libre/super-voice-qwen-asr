@@ -183,6 +183,19 @@ impl KvCache {
     }
 }
 
+/// A cache buffer of `shape`, zeros, in the persistent pool.
+///
+/// The cache is the largest buffer the model allocates past its weights,
+/// 224 MiB at 2048 positions, and lives as long as the model. In the dynamic
+/// pools it would set the size of every page they carve from then on, the
+/// pages the prefill's and the steps' temporaries take included: a request
+/// that needed a few megabytes of those would hold a page the cache's size.
+/// The persistent pool fits it exactly, and a cleanup hands it back once
+/// nothing holds it.
+fn cache_buffer(shape: [usize; 4], dtype: DType, device: &Device) -> Tensor<4> {
+    device.memory_persistent_allocations((), |()| Tensor::zeros(shape, (device, dtype)))
+}
+
 /// Everything a [`Transformer`] needs on top of its parameters to decode.
 #[derive(Debug, Clone)]
 pub struct TransformerState {
@@ -206,7 +219,7 @@ impl TransformerState {
         Self {
             rotary_emb: RotaryEmbedding::new(cfg.head_dim, cfg.rope_theta, capacity, dtype, device),
             cache: KvCache {
-                kv: Tensor::zeros(shape, (device, dtype)),
+                kv: cache_buffer(shape, dtype, device),
             },
             head_dim: cfg.head_dim,
             rope_theta: cfg.rope_theta,
@@ -234,8 +247,9 @@ impl TransformerState {
             "a cache cannot shrink from {old} to {capacity} positions"
         );
         let [rows, h, _, d] = self.cache.kv.dims();
-        let grown = Tensor::zeros([rows, h, capacity, d], (&self.device, self.dtype))
-            .slice_assign([0..rows, 0..h, 0..old, 0..d], self.cache.kv.clone());
+        let mut grown = cache_buffer([rows, h, capacity, d], self.dtype, &self.device);
+        let old_kv = self.cache.kv.clone();
+        grown.inplace(|cache| cache.slice_assign([0..rows, 0..h, 0..old, 0..d], old_kv));
         self.cache.kv = grown;
         self.rotary_emb = RotaryEmbedding::new(
             self.head_dim,
@@ -768,6 +782,14 @@ impl Transformer {
     pub fn pack(&mut self) {
         for layer in &mut self.layers {
             layer.self_attn.pack_norms();
+        }
+    }
+
+    /// The first `layers` layers and the final norm, over the same weights.
+    pub fn first_layers(&self, layers: usize) -> Self {
+        Self {
+            layers: self.layers.iter().take(layers).cloned().collect(),
+            ..self.clone()
         }
     }
 

@@ -80,27 +80,31 @@ fn max_new_tokens(samples: usize) -> usize {
 /// | ----: | ------: | ------: | ------------: |
 /// |   1 s |       1 |      64 |           256 |
 /// | 240 s |      32 |    4096 |          4096 |
-/// |   4 s |       1 |     128 |           256 |
-/// |  10 s |       2 |     256 |           256 |
-/// |  20 s |       4 |     512 |           512 |
-/// |  40 s |       8 |    1024 |          1024 |
 /// |  90 s |      16 |    2048 |          2048 |
+/// |  40 s |       8 |    1024 |          1024 |
+/// |  20 s |       4 |     512 |           512 |
+/// |  10 s |       2 |     256 |           256 |
+/// |   4 s |       1 |     128 |           256 |
 ///
 /// A context moves a prompt up a bucket or two, never past the last: it is
 /// cut to 512 tokens, and a minute of audio and the longest context come to
 /// 2048 positions, four minutes and it to 4096. The longest rung runs second,
-/// after the first has shown the model transcribes at all, and the cache it
-/// grows is given back before the rest, which capture their steps over the
-/// cache a transcription then uses (see [`RESERVED_POSITIONS`]). It runs only
-/// on a load that builds the kernels: what it tunes is kept with them, keyed
-/// on this build as the marker that says so is, and a later load would spend
-/// its time and memory on a shape a request reads back on its own.
+/// after the first has shown the model transcribes at all, and on two of the
+/// decoder's layers: every layer runs the same kernels, and the whole cache of
+/// four minutes would set what a first load takes. It runs only on a load that
+/// builds the kernels: what it tunes is kept with them, keyed on this build as
+/// the marker that says so is, and a later load would spend its time and
+/// memory on a shape a request reads back on its own.
+///
+/// The rest go from the longest down. A rung past [`RESERVED_POSITIONS`] gives
+/// its cache back and loses the steps captured over it, so the ones that fit
+/// come last, and leave theirs for the first requests.
 ///
 /// A longer recording meets a bucket the warm-up did not, and pays for its
 /// kernels once, on its own request.
-const WARM_UP_SECONDS: [f64; 7] = [1.0, LONGEST_WARM_UP_SECONDS, 4.0, 10.0, 20.0, 40.0, 90.0];
+const WARM_UP_SECONDS: [f64; 7] = [1.0, LONGEST_WARM_UP_SECONDS, 90.0, 40.0, 20.0, 10.0, 4.0];
 
-/// The longest rung of [`WARM_UP_SECONDS`], whose cache is given back.
+/// The longest rung of [`WARM_UP_SECONDS`], which runs on [`BUILD_LAYERS`].
 const LONGEST_WARM_UP_SECONDS: f64 = 240.0;
 
 /// The one rung a CPU build warms, which compiles nothing: it only proves the
@@ -127,13 +131,16 @@ fn warm_up_runs(build: bool) -> u64 {
 /// no more: the step's shape does not change from one token to the next.
 const WARM_UP_TOKENS: usize = 4;
 
-/// The positions the warm-up sizes the decode's cache for, up front: what
-/// its longest clip reaches, so that it captures every step over the cache
-/// a transcription then uses, and none is captured again.
-const RESERVED_POSITIONS: usize = 2048;
+/// The positions the decode's cache holds between requests, 112 KiB each: some
+/// thirty seconds of audio, with the text it is decoded into. A longer
+/// recording, or a long dictation context, gets a cache its own size for as
+/// long as it runs, and captures its steps over it, some 60 ms on an AMD
+/// BC-250.
+const RESERVED_POSITIONS: usize = 512;
 
-/// Encoder and decoder layers [`QwenAsr::build_kernels`] keeps: two, so that
-/// what runs between one layer and the next is built too.
+/// Encoder and decoder layers [`QwenAsr::build_kernels`] keeps, and decoder
+/// layers the longest warm-up runs: two, so that what runs between one layer
+/// and the next is built too.
 const BUILD_LAYERS: usize = 2;
 
 /// Audio for the warm-up to transcribe.
@@ -869,12 +876,8 @@ impl QwenAsr {
         let warmed = model
             .warm_up(&runs, phase == Phase::InitialSetup)
             .map_err(LoadError::Failed);
-        // The warm-up's longer clips need more scratch than most
-        // requests do, and the pools would keep every page it took for the
-        // process: their pages are sized to the key/value cache, 224 MiB, so
-        // its peak rounds up to whole pages. Handing the
-        // free ones back leaves 0.2 to 0.45 GiB less held after a load, and a
-        // longer request takes them again.
+        // The warm-up's longer clips need more scratch than most requests do,
+        // and the pools would keep every page they took.
         crate::vram::report(&device, "warm-up done", false);
         device.memory_cleanup();
         crate::vram::report(&device, "after the warm-up's cleanup", false);
@@ -926,15 +929,17 @@ impl QwenAsr {
             self.model.reserve(RESERVED_POSITIONS);
             crate::vram::report(self.model.device(), "cache reserved", false);
         }
-        // Whether the next rung is the first over the cache a transcription
-        // uses: the first of all, or the one after the longest when that runs.
-        let mut first_over_cache = !build;
-        for &seconds in ladder {
+        let mut all = true;
+        for (rung, &seconds) in ladder.iter().enumerate() {
+            let last = rung + 1 == ladder.len();
             let longest = ON_GPU && (seconds - LONGEST_WARM_UP_SECONDS).abs() < f64::EPSILON;
             if longest && !build {
                 continue;
             }
             let samples = warm_up_audio(seconds);
+            // The longest rung's cache is twice what a load otherwise holds,
+            // so it runs on two layers, which take a fourteenth of it.
+            let whole = longest.then(|| self.model.shorten(BUILD_LAYERS));
             // Both prompts a request can make: a language to detect and one
             // named. They differ in length, and a fresh machine that warmed
             // only one compiled the other's kernels inside its first request —
@@ -945,10 +950,10 @@ impl QwenAsr {
                     tokens += 1;
                     tokens <= WARM_UP_TOKENS
                 };
-                // The first clip over the cache a transcription uses also
-                // compiles the steps that score their choices, for the first
-                // transcription that asks for words.
-                let words = if ON_GPU && first_over_cache && language == Language::Detect {
+                // The last clip also builds and captures the steps that
+                // score their choices, for the first transcription that asks
+                // for words.
+                let words = if ON_GPU && last && language == Language::Detect {
                     WordsMode::Alternatives
                 } else {
                     WordsMode::None
@@ -966,11 +971,9 @@ impl QwenAsr {
                         anyhow::bail!("the model cannot transcribe: {error}");
                     }
                     log::warn!("the warm-up failed at {seconds}s: {error}");
-                    // A card too small for four minutes of audio still warms
-                    // every shorter one.
-                    if !longest {
-                        return Ok(false);
-                    }
+                    // A card too small for one length still warms every
+                    // shorter one. Four minutes is more than a load needs.
+                    all &= longest;
                 }
                 runs.fetch_add(1, Ordering::Relaxed);
                 crate::vram::report(
@@ -979,18 +982,19 @@ impl QwenAsr {
                     false,
                 );
             }
-            if longest {
+            if let Some(whole) = whole {
+                self.model.restore(whole);
+                self.model.reserve(RESERVED_POSITIONS);
+            } else if ON_GPU {
                 self.model.release_positions(RESERVED_POSITIONS);
-                self.model.device().memory_cleanup();
             }
-            first_over_cache = longest;
         }
         log::info!(
             "warmed {} audio lengths up in {:.1?}",
             ladder.len(),
             started.elapsed()
         );
-        Ok(true)
+        Ok(all)
     }
 
     fn encode(&self, text: &str) -> Result<Vec<u32>> {
@@ -1035,8 +1039,11 @@ impl QwenAsr {
     /// stays free between requests, and a pool keeps every page it took
     /// until told otherwise. It takes a few milliseconds, and the next
     /// request takes the pages again.
-    pub fn release_memory(&self) {
+    pub fn release_memory(&mut self) {
         crate::vram::report(self.model.device(), "request done", true);
+        if ON_GPU {
+            self.model.release_positions(RESERVED_POSITIONS);
+        }
         self.model.device().memory_cleanup();
         crate::vram::report(self.model.device(), "after a request's cleanup", true);
     }

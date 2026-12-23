@@ -452,6 +452,12 @@ fn prefill_len(len: usize) -> usize {
 /// 1.7B model, where two pieces of 1024 took 0.1 GB and ran as fast.
 const MAX_PREFILL_PIECE: usize = 1024;
 
+/// The layers [`Qwen3Asr::shorten`] took from a decoder, all of them.
+pub struct WholeDecoder {
+    transformer: Transformer,
+    layers: usize,
+}
+
 /// A loaded Qwen3-ASR checkpoint.
 pub struct Qwen3Asr {
     audio: AudioTower,
@@ -758,7 +764,7 @@ impl Qwen3Asr {
         };
         // The prefill writes every padded position, and the first step
         // attends over its window.
-        self.ensure_capacity(padded.max(window_for(len)));
+        self.fresh_capacity(padded.max(window_for(len)));
 
         let first = {
             let decoder = self.decoder.as_ref().expect("just ensured");
@@ -903,8 +909,37 @@ impl Qwen3Asr {
     /// needs, and the next transcription that does grows it again.
     pub fn release_positions(&mut self, positions: usize) {
         if self.decode_capacity().is_some_and(|c| c > positions) {
-            self.decoder = None;
+            self.drop_decoder();
             self.ensure_capacity(positions);
+        }
+    }
+
+    /// Leaves the decoder its first `layers` layers, and so a cache for no more
+    /// than those, until [`Self::restore`] is given what this returns. A warm-up
+    /// builds the kernels of a length whose whole cache it would rather not
+    /// hold this way: every layer runs the same ones, at the same shapes.
+    pub fn shorten(&mut self, layers: usize) -> WholeDecoder {
+        self.drop_decoder();
+        let count = self.text_config.num_hidden_layers;
+        self.text_config.num_hidden_layers = layers.min(count);
+        let first = self.text.transformer.first_layers(layers);
+        WholeDecoder {
+            transformer: std::mem::replace(&mut self.text.transformer, first),
+            layers: count,
+        }
+    }
+
+    /// Puts back the layers [`Self::shorten`] took, with no cache yet.
+    pub fn restore(&mut self, whole: WholeDecoder) {
+        self.drop_decoder();
+        self.text.transformer = whole.transformer;
+        self.text_config.num_hidden_layers = whole.layers;
+    }
+
+    /// Hands the cache, and the steps captured over it, back to the driver.
+    fn drop_decoder(&mut self) {
+        if self.decoder.take().is_some() {
+            self.device.memory_cleanup();
         }
     }
 
@@ -914,6 +949,17 @@ impl Qwen3Asr {
         self.decoder
             .as_ref()
             .map(|d| d.state.borrow().transformer.capacity())
+    }
+
+    /// Makes sure the caches hold at least `needed` positions when nothing in
+    /// them is needed any more, as a prefill starts: caches too small go back
+    /// to the driver before larger ones are made, where growing them holds
+    /// both at once.
+    fn fresh_capacity(&mut self, needed: usize) {
+        if self.decode_capacity().is_some_and(|c| c < needed) {
+            self.drop_decoder();
+        }
+        self.ensure_capacity(needed);
     }
 
     /// Makes sure the caches hold at least `needed` positions, growing them —

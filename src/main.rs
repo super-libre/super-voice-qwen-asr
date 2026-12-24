@@ -31,6 +31,7 @@ mod prompt;
 mod qwen3;
 mod server;
 mod transport;
+mod vram;
 mod words;
 
 use std::ffi::OsString;
@@ -82,6 +83,13 @@ fn cache_dir() -> PathBuf {
 }
 
 fn main() -> Result<()> {
+    // CUDA's NVRTC compiles little more than one kernel at a time per process,
+    // so on Linux a first load's kernels compile in worker processes: this same
+    // executable, started again. In a worker this call serves and never
+    // returns, so it comes before anything else runs, writes or spawns. In
+    // builds for other accelerators it does nothing.
+    cubecl::init_compiler_workers();
+
     // Asked by `just stage`, for the `build.json` it writes beside the binary.
     if std::env::args_os()
         .nth(1)

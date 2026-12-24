@@ -175,13 +175,15 @@
         "ro",
     ]
     supported_devices = ["cpu", "gpu"]
-    # On a GPU the weights take 1.1 GB (the decoder as Q4_K/Q6_K blocks, the
-    # embedding and the audio tower in f16), the key/value cache 0.23 GB, and
-    # transcribing from the GGUF files peaked at 2.16 GiB on an AMD BC-250
-    # (Vulkan), 1.56 GiB idle. Deliberately
-    # conservative: the daemon uses this to decide whether a GPU can hold the
-    # model at all.
-    estimated_vram_bytes = 3000000000
+    # On a GPU the weights take 0.72 GiB (the decoder as Q4_K/Q6_K blocks,
+    # whose output head is the embedding too, and the audio tower in f16) and
+    # the key/value cache 0.05 GiB. A load takes the most the first time, when
+    # it compiles and tunes the kernels: 1.30 GiB with CUDA on an RTX 3090,
+    # 1.21 GiB with Vulkan on an AMD BC-250. The estimate is the larger plus
+    # 10%, rounded up to 0.1 GiB; the daemon uses it to decide whether a GPU can
+    # hold the model at all. Seven minutes of audio at once take 2.1 GiB while
+    # they run.
+    estimated_vram_bytes = 1610612736
     processing_interval_ms = 1000
     prepare_files = [
         "models/qwen3-asr-0.6b/config.json",
@@ -250,10 +252,11 @@
         "ro",
     ]
     supported_devices = ["cpu", "gpu"]
-    # The weights take 2.4 GB on a GPU, the key/value cache 0.23 GB, and
-    # transcribing from the GGUF files peaked at 3.38 GiB on the first load and
-    # 3.01 GiB with the kernels cached, with the same headroom.
-    estimated_vram_bytes = 5000000000
+    # The weights take 1.66 GiB on a GPU and the key/value cache 0.05 GiB. A
+    # first load peaks at 2.27 GiB with CUDA and 2.17 GiB with Vulkan, on the
+    # same GPUs; the larger with the same headroom. Seven minutes of audio take
+    # 3.0 GiB.
+    estimated_vram_bytes = 2684354560
     processing_interval_ms = 1500
     prepare_files = [
         "models/qwen3-asr-1.7b/config.json",

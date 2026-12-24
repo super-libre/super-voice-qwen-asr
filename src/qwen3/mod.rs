@@ -76,9 +76,9 @@ impl Kernels {
 }
 
 /// Which of the text decoder's matrices a load keeps as `Q4_K` and `Q6_K` blocks:
-/// its layers' projections, and its output head. The audio tower, the token
-/// embedding and the decoder's norms stay dense: the tower runs once a clip,
-/// like a prefill, compute-bound, and a step reads one row of the embedding.
+/// its layers' projections, and its output head, which from a GGUF file is the
+/// token embedding too. The audio tower and the decoder's norms stay dense: the
+/// tower runs once a clip, like a prefill, compute-bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Precision {
     pub decoder: Mix,

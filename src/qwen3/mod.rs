@@ -144,23 +144,6 @@ impl Precision {
         format!("decoder={},head={}", self.decoder, self.head)
     }
 
-    /// The weights part of the confidence `scorer` id the contract asks for
-    /// (`<weights>.<recipe>`, `[a-z0-9_.-]`): `q4km` for the default, the
-    /// compute dtype when every weight is dense. A 4-bit decoder's softmax is
-    /// not the dense one's, so scores from each need their own calibration.
-    pub fn scorer_weights(self, dtype: DType) -> String {
-        if self == Self::DENSE {
-            return format!("{dtype:?}").to_lowercase();
-        }
-        let name = |mix: Mix| mix.to_string().replace('+', "p");
-        let mut weights = name(self.decoder);
-        if self.head != Mix::Q6K {
-            weights.push_str("-head");
-            weights.push_str(&name(self.head));
-        }
-        weights
-    }
-
     /// The kind the checkpoint's tensor `name` is kept as, of a decoder of
     /// `layers` layers, `None` for dense.
     pub fn kind(self, name: &str, layers: usize) -> Option<BlockKind> {
@@ -519,15 +502,21 @@ mod tests {
         assert_eq!(bits(&bf16_to_f16(&data)), bits(&burns));
     }
 
-    /// A spec names the weights a load keeps, and the scorer id says them in
-    /// lowercase, `+` spelled `p`, the head only when it is not the default.
+    /// A spec names the weights a load keeps: a mix for the decoder, or
+    /// parts, the head `Q6_K` unless named.
     #[test]
-    fn a_precision_parses_and_names_its_scorer() {
-        let scorer = |spec: &str| Precision::parse(spec).unwrap().scorer_weights(DType::F16);
-        assert_eq!(scorer(""), "q4km");
-        assert_eq!(scorer("dense"), "f16");
-        assert_eq!(scorer("q4km+"), "q4kmp");
-        assert_eq!(scorer("decoder=q4km,head=q4km"), "q4km-headq4km");
+    fn a_precision_parses() {
+        let parse = |spec: &str| Precision::parse(spec).unwrap();
+        assert_eq!(parse(""), Precision::DEFAULT);
+        assert_eq!(parse("dense"), Precision::DENSE);
+        assert_eq!(parse("q4km+").head, Mix::Q6K);
+        assert_eq!(
+            parse("decoder=q4km,head=q4km"),
+            Precision {
+                decoder: Mix::Q4KM,
+                head: Mix::Q4KM,
+            }
+        );
         assert!(Precision::parse("q3").is_err());
     }
 

@@ -26,7 +26,7 @@ use crate::lang::{self, Language};
 use crate::model::{self, LoadError, Outcome, QwenAsr};
 use crate::model_thread::ModelThread;
 use crate::progress::{Phase, Report};
-use crate::words::{Word, WordsMode};
+use crate::words::Word;
 
 /// Where the model is in its lifecycle, as `GET /v1/status` reports it.
 #[derive(Debug, Clone, PartialEq)]
@@ -404,10 +404,11 @@ async fn cancel(State(s): State<Arc<AppState>>) -> Response {
 struct TranscribeOptions {
     #[serde(default)]
     stream_realtime: Option<bool>,
-    /// Word confidence: `none` (the default), `scores` or `alternatives`.
-    /// Anything else asks for none, as an older backend would read it.
+    /// Whether to send `words`: only `true` asks (see
+    /// [`crate::words::wanted`]). Any JSON value is read, so that no value
+    /// of it fails the request; anything else asks for none.
     #[serde(default)]
-    words: Option<String>,
+    words: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -468,7 +469,7 @@ async fn transcribe(
         sample_rate,
         language,
         context: crate::context::from_headers(&headers),
-        words: WordsMode::parse(options.words.as_deref()),
+        words: crate::words::wanted(options.words.as_ref()),
     };
 
     if stream {
@@ -494,20 +495,19 @@ struct Input {
     language: Language,
     /// The dictation context, folded; empty when there is none.
     context: String,
-    /// What it asks of the words.
-    words: WordsMode,
+    /// Whether it asks for words.
+    words: bool,
 }
 
 /// A transcription's outcome, and its words when it asked for them and they
-/// could be made, with the `scorer` id they carry.
-type Transcribed = (Outcome, Option<(String, Vec<Word>)>);
+/// could be made.
+type Transcribed = (Outcome, Option<Vec<Word>>);
 
 /// The result body of a finished transcription: `transcription`, and beside
-/// it `scorer` and `words` when there are words.
-fn finished(text: &str, words: Option<(String, Vec<Word>)>) -> Value {
+/// it `words` when there are words.
+fn finished(text: &str, words: Option<Vec<Word>>) -> Value {
     let mut body = json!({ "transcription": text });
-    if let Some((scorer, words)) = words {
-        body["scorer"] = json!(scorer);
+    if let Some(words) = words {
         body["words"] = json!(words);
     }
     body
@@ -556,7 +556,7 @@ fn run_transcription(
         "transcribed {seconds:.2}s of audio in {:.1} ms",
         started.elapsed().as_secs_f64() * 1e3
     );
-    Ok((outcome, words.map(|words| (model.scorer(), words))))
+    Ok((outcome, words))
 }
 
 async fn transcribe_oneshot(s: &Arc<AppState>, input: Input) -> Response {
@@ -1104,14 +1104,30 @@ mod tests {
             assert!(body.get("words").is_none(), "{body}");
         }
         assert!(!state.busy.load(Ordering::SeqCst));
-        // Asked for, words come with the scorer that made them, or not at
-        // all.
-        let body = json!({ "audio_data": tone(2.0, 16_000), "options": { "words": "scores" } });
+        // Asked for with the daemon's `true`, words come beside the same
+        // transcription, or not at all; nothing else is added. A value it does
+        // not know asks for none, and fails nothing.
+        let (_, plain) = call(
+            app.clone(),
+            post(
+                "/v1/transcribe",
+                &json!({ "audio_data": tone(2.0, 16_000) }),
+            ),
+        )
+        .await;
+        let body = json!({ "audio_data": tone(2.0, 16_000), "options": { "words": true } });
         let (status, body) = call(app.clone(), post("/v1/transcribe", &body)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(
-            body.get("words").is_some(),
-            body.get("scorer").is_some(),
+        assert_eq!(body["transcription"], plain["transcription"], "{body}");
+        let keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            keys.iter()
+                .all(|k| ["status", "transcription", "words"].contains(k)),
             "{body}"
         );
         if let Some(words) = body["words"].as_array() {
@@ -1122,6 +1138,32 @@ mod tests {
                     .map(|w| w["text"].as_str().unwrap())
                     .eq(text.split_whitespace())
             );
+            for word in words {
+                let fields = word.as_object().unwrap();
+                assert!(fields["confidence"].is_number(), "{word}");
+                assert!(
+                    fields
+                        .keys()
+                        .all(|k| ["text", "confidence", "alternatives"].contains(&k.as_str())),
+                    "{word}"
+                );
+                if let Some(alternatives) = fields.get("alternatives") {
+                    let alternatives = alternatives.as_array().unwrap();
+                    assert!((1..=3).contains(&alternatives.len()), "{word}");
+                    assert!(alternatives.iter().all(Value::is_string), "{word}");
+                }
+            }
+        }
+        for words in [
+            json!(false),
+            json!("raw"),
+            json!(7),
+            json!({ "kind": "raw" }),
+        ] {
+            let body = json!({ "audio_data": tone(2.0, 16_000), "options": { "words": words } });
+            let (status, body) = call(app.clone(), post("/v1/transcribe", &body)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.get("words").is_none(), "{body}");
         }
     }
 

@@ -321,45 +321,42 @@ pub struct Prompt<'a> {
 pub enum Scoring {
     /// Nothing: a transcription that asks for no words pays for none.
     Off,
-    /// The choice's probability.
-    Scores,
-    /// Its probability and the likeliest tokens at its position.
+    /// The choice's probability and the likeliest tokens at its position.
     Alternatives,
 }
 
 /// How many of the likeliest tokens a step keeps when alternatives are asked
-/// for: the choice and up to five others.
+/// for: the choice and up to five others, of which a word sends at most three
+/// that the decoder shows are whole words.
 pub const ALTERNATIVES: usize = 6;
 
 /// What a step's logits say of its choice: the choice's probability, (1),
-/// and, when alternatives are asked for, the [`ALTERNATIVES`] likeliest
-/// tokens, choice included, and their probabilities, (K) each.
+/// and the [`ALTERNATIVES`] likeliest tokens, choice included, and their
+/// probabilities, (K) each.
 #[derive(Clone)]
 pub struct ScoreRow {
     prob: Tensor<1>,
-    top: Option<(Tensor<1>, Tensor<1, Int>)>,
+    top: (Tensor<1>, Tensor<1, Int>),
 }
 
 /// What the logits (V) of a step say of their choice, the argmax: its softmax
 /// probability, `exp(max - logsumexp)`, which is one over the sum of
-/// `exp(logit - max)`; and with `top`, the [`ALTERNATIVES`] likeliest tokens
-/// and theirs. Computed in f32 on the device, so only these few numbers are
+/// `exp(logit - max)`; and the [`ALTERNATIVES`] likeliest tokens and
+/// theirs. Computed in f32 on the device, so only these few numbers are
 /// ever read.
 ///
 /// The top-k is Burn's `topk_with_indices`, which sorts the whole vocabulary
 /// on the device: the simple way first, measured in `results.md`; a top-k
 /// reduction in cubek would replace it.
-pub fn score_logits(logits: Tensor<1>, top: bool) -> ScoreRow {
+pub fn score_logits(logits: Tensor<1>) -> ScoreRow {
     let logits = logits.cast(DType::F32);
     // `(1)`, which broadcasts over the vocabulary.
     let max = logits.clone().max();
     let shifted = logits - max;
     let sum = shifted.clone().exp().sum();
     let prob = sum.recip();
-    let top = top.then(|| {
-        let (values, ids) = shifted.topk_with_indices(ALTERNATIVES, 0);
-        (values.exp() * prob.clone(), ids)
-    });
+    let (values, ids) = shifted.topk_with_indices(ALTERNATIVES, 0);
+    let top = (values.exp() * prob.clone(), ids);
     ScoreRow { prob, top }
 }
 
@@ -380,6 +377,8 @@ pub struct Decoded {
     pub tokens: Vec<u32>,
     /// One a token of `tokens`, when the decode scored them; empty otherwise.
     pub scores: Vec<TokenScore>,
+    /// The prompt's length: `tokens[i]` was fed at `prompt_len + i`.
+    pub prompt_len: usize,
     /// From the start of the decode to the first token's read: the prefill,
     /// with the audio tower's work still queued before it.
     pub first_token: std::time::Duration,
@@ -475,9 +474,6 @@ pub struct Qwen3Asr {
     decoder: Option<Decoder>,
     text_config: TextConfig,
     precision: Precision,
-    /// Whether the weights came from GGUF files, whose decoder is the file's
-    /// `Q4_K_M` whether its blocks are kept or dequantized.
-    gguf: bool,
     device: Device,
     dtype: DType,
 }
@@ -550,9 +546,7 @@ impl Qwen3Asr {
                 cfg, weights, dtype, device, read, precision, cache_dir, kernels,
             )
         })?;
-        let mut model = Self::assemble(model, cfg, precision, dtype, device);
-        model.gguf = is_gguf(weights);
-        Ok(model)
+        Ok(Self::assemble(model, cfg, precision, dtype, device))
     }
 
     /// The model `cfg` describes with every weight zero, in `dtype`, its
@@ -614,7 +608,6 @@ impl Qwen3Asr {
             decoder: None,
             text_config: cfg.thinker_config.text_config.clone(),
             precision,
-            gguf: false,
             device: device.clone(),
             dtype,
         }
@@ -675,27 +668,6 @@ impl Qwen3Asr {
     /// The device the model runs on.
     pub fn device(&self) -> &Device {
         &self.device
-    }
-
-    /// The type the model computes in.
-    #[cfg(test)]
-    pub fn dtype(&self) -> DType {
-        self.dtype
-    }
-
-    /// The weights part of the words' `scorer` id: the precision's (see
-    /// [`Precision::scorer_weights`]), except from GGUF files, where it is
-    /// `gguf-q4km`, on the CPU too: dequantized, the decoder still holds the
-    /// file's `Q4_K_M` values, and scores as its blocks do. The prefix keeps
-    /// them apart from this backend's own `q4km` blocks: the file's quantizer
-    /// used an importance matrix, so its scores need a calibration of their
-    /// own, as the Voxtral backend's GGUF scores do.
-    pub fn scorer_weights(&self) -> String {
-        if self.gguf {
-            "gguf-q4km".to_string()
-        } else {
-            self.precision.scorer_weights(self.dtype)
-        }
     }
 
     /// Encodes a log-mel spectrogram of `frames` frames into the (N, hidden)
@@ -792,7 +764,7 @@ impl Qwen3Asr {
             let last = last.expect("the last position lies in some piece");
             let logits = self.lm_head.forward(last).reshape([-1]);
             if scoring != Scoring::Off {
-                let row = score_logits(logits.clone(), scoring == Scoring::Alternatives);
+                let row = score_logits(logits.clone());
                 let at = position(len - 1, &self.device);
                 store_scores(state, &at, row);
             }
@@ -834,11 +806,12 @@ impl Qwen3Asr {
         let scores = if scoring == Scoring::Off {
             Vec::new()
         } else {
-            self.read_scores(len - 1, tokens.len(), scoring)
+            self.read_scores(len - 1, tokens.len())
         };
         Decoded {
             tokens,
             scores,
+            prompt_len: len,
             first_token,
             rest: started.elapsed().saturating_sub(first_token),
         }
@@ -1074,14 +1047,14 @@ impl Qwen3Asr {
 
     /// The scores of the `count` choices made from position `from` on: a few
     /// numbers a choice, the vocabulary's logits never leave the device.
-    fn read_scores(&self, from: usize, count: usize, scoring: Scoring) -> Vec<TokenScore> {
+    fn read_scores(&self, from: usize, count: usize) -> Vec<TokenScore> {
         if count == 0 {
             return Vec::new();
         }
         let decoder = self.decoder.as_ref().expect("a decode made the decoder");
         let state = decoder.state.borrow();
         let probs = read_f32(state.probs.clone().narrow(0, from, count));
-        let top = (scoring == Scoring::Alternatives).then(|| {
+        let top = {
             let (top_probs, ids) = &state.top;
             let top_probs = read_f32(top_probs.clone().narrow(0, from, count));
             let ids: Vec<i64> = ids
@@ -1092,22 +1065,53 @@ impl Qwen3Asr {
                 .iter::<i64>()
                 .collect();
             (top_probs, ids)
-        });
+        };
         probs
             .into_iter()
             .enumerate()
             .map(|(i, prob)| TokenScore {
                 prob,
-                top: top.as_ref().map_or_else(Vec::new, |(top_probs, ids)| {
-                    (0..ALTERNATIVES)
-                        .filter_map(|k| {
-                            let at = i * ALTERNATIVES + k;
-                            u32::try_from(ids[at]).ok().map(|id| (id, top_probs[at]))
-                        })
-                        .collect()
-                }),
+                top: (0..ALTERNATIVES)
+                    .filter_map(|k| {
+                        let at = i * ALTERNATIVES + k;
+                        u32::try_from(top.1[at]).ok().map(|id| (id, top.0[at]))
+                    })
+                    .collect(),
             })
             .collect()
+    }
+
+    /// The model's next choice after each guess in `guesses`, (index, token):
+    /// `token` fed in place of `decoded.tokens[index]`, at its position, with
+    /// what the decode fed before it as its context. One unscored step a
+    /// guess, which shows whether the guess is a whole word (see
+    /// [`crate::words::ends_word`]).
+    ///
+    /// Runs right after the decode of `decoded`, on the cache it left. A
+    /// check writes its guess's keys and values at its own position, where
+    /// a later step would only read them, so the checks go from the last
+    /// position back: each reads the decode's own context before it. The
+    /// next decode runs its prompt from position 0 again.
+    ///
+    /// # Panics
+    /// If the device fails a read.
+    pub fn check_guesses(&mut self, decoded: &Decoded, guesses: &[(usize, u32)]) -> Vec<u32> {
+        let mut order: Vec<usize> = (0..guesses.len()).collect();
+        order.sort_by_key(|&k| std::cmp::Reverse(guesses[k].0));
+        let mut reads = Vec::with_capacity(guesses.len());
+        for k in order {
+            let (index, token) = guesses[k];
+            let next =
+                self.enqueue_step(decoded.prompt_len + index, Fed::Host(token), Scoring::Off);
+            // Read before the next check is queued: it writes the same output
+            // buffer, and the copy runs in stream order.
+            reads.push((k, start_read(next)));
+        }
+        let mut next = vec![0; guesses.len()];
+        for (k, read) in reads {
+            next[k] = finish_read(read);
+        }
+        next
     }
 }
 
@@ -1121,25 +1125,24 @@ fn store_scores(state: &mut StepState, at: &Tensor<1, Int>, row: ScoreRow) {
     state
         .probs
         .inplace(|probs| probs.select_assign(0, at.clone(), row.prob, IndexingUpdateOp::Assign));
-    if let Some((top_probs, top_ids)) = row.top {
-        let (probs, ids) = &mut state.top;
-        probs.inplace(|probs| {
-            probs.select_assign(
-                0,
-                at.clone(),
-                top_probs.unsqueeze::<2>(),
-                IndexingUpdateOp::Assign,
-            )
-        });
-        ids.inplace(|ids| {
-            ids.select_assign(
-                0,
-                at.clone(),
-                top_ids.unsqueeze::<2>(),
-                IndexingUpdateOp::Assign,
-            )
-        });
-    }
+    let (top_probs, top_ids) = row.top;
+    let (probs, ids) = &mut state.top;
+    probs.inplace(|probs| {
+        probs.select_assign(
+            0,
+            at.clone(),
+            top_probs.unsqueeze::<2>(),
+            IndexingUpdateOp::Assign,
+        )
+    });
+    ids.inplace(|ids| {
+        ids.select_assign(
+            0,
+            at.clone(),
+            top_ids.unsqueeze::<2>(),
+            IndexingUpdateOp::Assign,
+        )
+    });
 }
 
 /// `pos` as a one-element tensor on `device`.
@@ -1181,8 +1184,7 @@ fn capture_step(
             .transformer
             .forward_at(xs, &pos, &state.transformer, window);
         let logits = lm_head.forward(hidden).reshape([-1]);
-        let row = (scoring != Scoring::Off)
-            .then(|| score_logits(logits.clone(), scoring == Scoring::Alternatives));
+        let row = (scoring != Scoring::Off).then(|| score_logits(logits.clone()));
         (logits.argmax(0), kv, row)
     });
     // Compiled and autotuned outside the capture: tuning allocates the buffers
@@ -1391,12 +1393,7 @@ mod tests {
             ControlFlow::Continue(())
         });
         assert_eq!(plain.scores, []);
-        let scored = model.generate(PROMPT, audio.clone(), steps, &[], Scoring::Scores, |_| {
-            ControlFlow::Continue(())
-        });
-        assert_eq!(scored.tokens, plain.tokens);
-        assert_eq!(scored.scores.len(), steps);
-        let alternatives = model.generate(
+        let scored = model.generate(
             PROMPT,
             audio.clone(),
             steps,
@@ -1404,21 +1401,33 @@ mod tests {
             Scoring::Alternatives,
             |_| ControlFlow::Continue(()),
         );
-        assert_eq!(alternatives.tokens, plain.tokens);
-        for ((token, score), alt) in plain
-            .tokens
-            .iter()
-            .zip(&scored.scores)
-            .zip(&alternatives.scores)
-        {
+        assert_eq!(scored.tokens, plain.tokens);
+        assert_eq!(scored.scores.len(), steps);
+        for (token, score) in plain.tokens.iter().zip(&scored.scores) {
             assert!(score.prob > 0.0 && score.prob <= 1.0, "{score:?}");
-            assert_eq!(score.top, []);
-            assert!((alt.prob - score.prob).abs() < 1e-5);
-            assert_eq!(alt.top.len(), ALTERNATIVES);
-            assert_eq!(alt.top[0].0, *token, "{alt:?}");
-            assert!((alt.top[0].1 - alt.prob).abs() < 1e-5);
-            assert!(alt.top.windows(2).all(|w| w[0].1 >= w[1].1), "{alt:?}");
+            assert_eq!(score.top.len(), ALTERNATIVES);
+            assert_eq!(score.top[0].0, *token, "{score:?}");
+            assert!((score.top[0].1 - score.prob).abs() < 1e-5);
+            assert!(score.top.windows(2).all(|w| w[0].1 >= w[1].1), "{score:?}");
         }
+
+        // A check feeds a guess at its token's position, after the decode's
+        // own context: fed the token the decode chose there, it chooses what
+        // the decode chose next, a guess checked before it at a later
+        // position or after it at an earlier one notwithstanding.
+        let tokens = &scored.tokens;
+        let other = scored.scores[5].top[1].0;
+        let guesses = [
+            (20, tokens[20]),
+            (5, other),
+            (4, tokens[4]),
+            (30, tokens[30]),
+        ];
+        let next = model.check_guesses(&scored, &guesses);
+        assert_eq!(next.len(), guesses.len());
+        assert_eq!(next[0], tokens[21]);
+        assert_eq!(next[2], tokens[5]);
+        assert_eq!(next[3], tokens[31]);
 
         // The first choice's probability is the softmax of the prefill's
         // logits, computed on the host.

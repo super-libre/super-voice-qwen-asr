@@ -33,7 +33,7 @@ use crate::qwen3::Precision;
 use crate::qwen3::audio::{MelFilters, SAMPLE_RATE, frame_count, log_mel_spectrogram};
 use crate::qwen3::config::{Config, GenerationConfig};
 use crate::qwen3::model::{Prompt, Qwen3Asr, Scoring};
-use crate::words::{self, Scored, Word, WordsMode};
+use crate::words::{self, Scored, Word};
 
 /// The models `backend.toml` declares, by wire name. A load naming another is
 /// `400 invalid_model`, and a test holds this list to the manifest's.
@@ -953,11 +953,7 @@ impl QwenAsr {
                 // The last clip also builds and captures the steps that
                 // score their choices, for the first transcription that asks
                 // for words.
-                let words = if ON_GPU && last && language == Language::Detect {
-                    WordsMode::Alternatives
-                } else {
-                    WordsMode::None
-                };
+                let words = ON_GPU && last && language == Language::Detect;
                 let result = catching(|| {
                     self.transcribe_with_words(&samples, language, "", words, keep_going, |_| {})
                 });
@@ -1027,7 +1023,7 @@ impl QwenAsr {
             samples,
             language,
             context,
-            WordsMode::None,
+            false,
             should_continue,
             on_preview,
         )
@@ -1048,16 +1044,9 @@ impl QwenAsr {
         crate::vram::report(self.model.device(), "after a request's cleanup", true);
     }
 
-    /// The `scorer` id the words of this model carry: the weights it runs,
-    /// and the `token_min` recipe (see [`crate::words`]).
-    #[must_use]
-    pub fn scorer(&self) -> String {
-        format!("{}.token_min", self.model.scorer_weights())
-    }
-
     /// Transcribe `samples`, mono 16 kHz in `[-1, 1]` (see
-    /// [`crate::audio::normalize`]), and when `words` asks, score the words of
-    /// a finished transcription.
+    /// [`crate::audio::normalize`]), and when `words`, score the words of a
+    /// finished transcription and find their alternatives.
     ///
     /// `context` is the user's dictation context, as [`crate::context`] folds
     /// it, or empty; it is cut to [`crate::context::MAX_TOKENS`], and every
@@ -1079,7 +1068,7 @@ impl QwenAsr {
         samples: &[f32],
         language: Language,
         context: &str,
-        words: WordsMode,
+        words: bool,
         mut should_continue: impl FnMut() -> bool,
         mut on_preview: impl FnMut(&str),
     ) -> Result<(Outcome, Option<Vec<Word>>)> {
@@ -1087,10 +1076,10 @@ impl QwenAsr {
         let (before, after) = prompt::template(context, language);
         let prefix = self.encode(&before)?;
         let suffix = self.encode(&after)?;
-        let scoring = match words {
-            WordsMode::None => Scoring::Off,
-            WordsMode::Scores => Scoring::Scores,
-            WordsMode::Alternatives => Scoring::Alternatives,
+        let scoring = if words {
+            Scoring::Alternatives
+        } else {
+            Scoring::Off
         };
 
         let mut pieces: Vec<String> = Vec::new();
@@ -1157,7 +1146,12 @@ impl QwenAsr {
             let text = prompt::parse_answer(&raw, language);
             if let Some(parts) = &mut scored {
                 match Self::scored_answer(tokenizer, &decoded, &raw, &text, language) {
-                    Some(part) => parts.push(part),
+                    Some(mut part) => {
+                        // On the cache this piece's decode left, before the
+                        // next piece's prefill overwrites it.
+                        Self::check_guesses(model, tokenizer, &self.eos, &decoded, &mut part);
+                        parts.push(part);
+                    }
                     None => scored = None,
                 }
             }
@@ -1175,9 +1169,34 @@ impl QwenAsr {
             if joined.text != text {
                 return None;
             }
-            joined.words(words == WordsMode::Alternatives)
+            joined.words()
         });
         Ok((Outcome::Finished(text), words))
+    }
+
+    /// Marks the guesses in `part`, a piece's answer just decoded as
+    /// `decoded`, that the decoder shows are whole words: one unscored step
+    /// each (see [`Qwen3Asr::check_guesses`]), for the guesses its words
+    /// could send ([`Scored::checks`]).
+    fn check_guesses(
+        model: &mut Qwen3Asr,
+        tokenizer: &Tokenizer,
+        eos: &[u32],
+        decoded: &crate::qwen3::model::Decoded,
+        part: &mut Scored,
+    ) {
+        let checks = part.checks();
+        if checks.is_empty() {
+            return;
+        }
+        let guesses: Vec<(usize, u32)> = checks.iter().map(|&(token, _, id)| (token, id)).collect();
+        let next = model.check_guesses(decoded, &guesses);
+        for (&(token, guess, _), next) in checks.iter().zip(next) {
+            let complete =
+                eos.contains(&next) || words::ends_word(&Self::decode(tokenizer, &[next]));
+            part.mark(token, guess, complete);
+        }
+        log::debug!("checked {} guesses for whole words", checks.len());
     }
 
     /// The text of one piece's answer with the tokens of its characters:
@@ -1362,6 +1381,82 @@ mod tests {
         assert_eq!(outcome, Outcome::Stopped(String::new()));
     }
 
+    /// With a checkpoint at hand (`QWEN3_ASR_BACKEND_DIR`, as above), words
+    /// asked for leave the JFK clip's transcript as it was, line up with it,
+    /// and carry at most three alternatives, each one word the decoder showed
+    /// is whole.
+    #[test]
+    fn scores_the_fixtures_words_when_weights_are_present() {
+        let Some(dir) = std::env::var_os("QWEN3_ASR_BACKEND_DIR") else {
+            eprintln!("skipping: QWEN3_ASR_BACKEND_DIR is not set");
+            return;
+        };
+        let samples = crate::audio::tests::read_wav(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/jfk.wav"),
+        );
+        let samples = crate::audio::normalize(samples, SAMPLE_RATE);
+        // The clip under loud noise too, for words the model is unsure of.
+        let mut seed = 1u32;
+        let noisy: Vec<f32> = samples
+            .iter()
+            .map(|s| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                #[allow(clippy::cast_precision_loss)]
+                let noise = (seed >> 8) as f32 / (1 << 24) as f32 - 0.5;
+                s + noise * 0.6
+            })
+            .collect();
+        let mut model = QwenAsr::load(Path::new(&dir), "qwen3-asr-0.6b", None, &|_| {}).unwrap();
+        let mut with_alternatives = 0;
+        for (samples, language, clean) in [
+            (&samples, Language::Detect, true),
+            (&samples, Language::Forced("English"), true),
+            (&noisy, Language::Forced("English"), false),
+        ] {
+            let plain = model
+                .transcribe(samples, language, "", || true, |_| {})
+                .unwrap();
+            let (outcome, words) = model
+                .transcribe_with_words(samples, language, "", true, || true, |_| {})
+                .unwrap();
+            assert_eq!(outcome, plain);
+            let Outcome::Finished(text) = outcome else {
+                panic!("the transcription did not finish: {outcome:?}");
+            };
+            // A noisy answer may repeat itself, which costs it its words.
+            let Some(words) = words.or_else(|| (!clean).then(Vec::new)) else {
+                panic!("no words for {text:?}");
+            };
+            if !clean && words.is_empty() {
+                continue;
+            }
+            eprintln!("{}", serde_json::to_string(&words).unwrap());
+            assert!(
+                words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .eq(text.split_whitespace())
+            );
+            with_alternatives += words.iter().filter(|w| !w.alternatives.is_empty()).count();
+            for word in &words {
+                assert!((0.0..=1.0).contains(&word.confidence), "{word:?}");
+                assert!(word.alternatives.len() <= 3, "{word:?}");
+                for alternative in &word.alternatives {
+                    assert!(!alternative.is_empty(), "{word:?}");
+                    assert!(!alternative.contains(char::is_whitespace), "{word:?}");
+                    assert_ne!(
+                        alternative.to_lowercase(),
+                        word.text
+                            .trim_matches(|c: char| !c.is_alphanumeric())
+                            .to_lowercase(),
+                        "{word:?}"
+                    );
+                }
+            }
+        }
+        eprintln!("{with_alternatives} words with alternatives");
+    }
+
     use crate::fixture::{self, Layout};
     use crate::progress::{Phase, Step};
 
@@ -1511,60 +1606,47 @@ mod tests {
     }
 
     /// Words come back only when asked for, line up with the text, and carry
-    /// scores in `[0, 1]`; the fixture's noise is whatever it decodes, so the
-    /// words are checked against it rather than against a transcript.
+    /// a confidence in `[0, 1]` and at most three alternatives; the fixture's
+    /// noise is whatever it decodes, so the words are checked against it
+    /// rather than against a transcript. Asking for them changes nothing of
+    /// the text.
     #[test]
     fn transcribes_with_words_when_asked() {
         let backend = fixture::backend(Layout::Single);
         let mut model = load_fixture(&backend).unwrap();
-        // The weights the load ran, and the recipe: on a CPU always dense.
-        let weights = Precision::for_device(model.model.device())
-            .unwrap()
-            .scorer_weights(model.model.dtype());
-        assert_eq!(model.scorer(), format!("{weights}.token_min"));
-        if !ON_GPU {
-            assert_eq!(model.scorer(), "f32.token_min");
-        }
         let samples = warm_up_audio(3.0);
         for language in [Language::Detect, Language::Forced("English")] {
-            let (_, none) = model
-                .transcribe_with_words(&samples, language, "", WordsMode::None, || true, |_| {})
+            let (plain, none) = model
+                .transcribe_with_words(&samples, language, "", false, || true, |_| {})
                 .unwrap();
             assert!(none.is_none());
-            for mode in [WordsMode::Scores, WordsMode::Alternatives] {
-                let (outcome, words) = model
-                    .transcribe_with_words(&samples, language, "", mode, || true, |_| {})
-                    .unwrap();
-                let Outcome::Finished(text) = outcome else {
-                    panic!("not finished: {outcome:?}");
-                };
-                let plain = model
-                    .transcribe(&samples, language, "", || true, |_| {})
-                    .unwrap();
-                assert_eq!(plain, Outcome::Finished(text.clone()));
-                if let Some(words) = words {
-                    assert!(
-                        words
-                            .iter()
-                            .map(|w| w.text.as_str())
-                            .eq(text.split_whitespace())
-                    );
-                    for word in &words {
-                        assert!((0.0..=1.0).contains(&word.score), "{word:?}");
-                        if mode == WordsMode::Scores {
-                            assert!(word.alternatives.is_none());
-                        }
-                    }
-                } else {
-                    // Only a transcript a repetition fix edited, or one in a
-                    // script without spaces, goes without.
-                    assert!(
-                        crate::words::spaceless(&text)
-                            || prompt::fix_repetitions(&text, 20) != text
-                            || text.chars().count() > 2 * 20,
-                        "{text:?}"
-                    );
+            let (outcome, words) = model
+                .transcribe_with_words(&samples, language, "", true, || true, |_| {})
+                .unwrap();
+            assert_eq!(outcome, plain);
+            let Outcome::Finished(text) = outcome else {
+                panic!("not finished: {outcome:?}");
+            };
+            if let Some(words) = words {
+                assert!(
+                    words
+                        .iter()
+                        .map(|w| w.text.as_str())
+                        .eq(text.split_whitespace())
+                );
+                for word in &words {
+                    assert!((0.0..=1.0).contains(&word.confidence), "{word:?}");
+                    assert!(word.alternatives.len() <= 3, "{word:?}");
                 }
+            } else {
+                // Only a transcript a repetition fix edited, or one in a
+                // script without spaces, goes without.
+                assert!(
+                    crate::words::spaceless(&text)
+                        || prompt::fix_repetitions(&text, 20) != text
+                        || text.chars().count() > 2 * 20,
+                    "{text:?}"
+                );
             }
         }
     }

@@ -40,3 +40,32 @@ fn the_binary_names_the_accelerator_it_was_built_for() {
         "no asset in backend.toml has accel = {accel}"
     );
 }
+
+/// Every model returns its words with the model's own confidence, so each
+/// declares `reports_word_confidence`, which needs contract v5, and none still
+/// declares `word_confidence`, the draft's key, which Super Voice does not
+/// read.
+#[test]
+fn every_model_reports_word_confidence() {
+    let manifest = include_str!("../backend.toml");
+    let keys: Vec<(&str, &str)> = manifest
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim(), value.trim()))
+        .collect();
+    let models = manifest
+        .lines()
+        .filter(|line| line.trim() == "[[models]]")
+        .count();
+    let reporting = keys
+        .iter()
+        .filter(|&&(key, value)| key == "reports_word_confidence" && value == "true")
+        .count();
+    assert!(models > 0, "no models in backend.toml");
+    assert_eq!(reporting, models, "a model does not report word confidence");
+    assert!(
+        !keys.iter().any(|&(key, _)| key == "word_confidence")
+            && !manifest.contains("[models.word_confidence]"),
+        "backend.toml still declares `word_confidence`"
+    );
+}

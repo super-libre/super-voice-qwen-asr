@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Per-word confidence: what a transcript's words score, by the contract's
-//! `token_min` recipe (`stack-patches/confidence-design/contract-draft.md`).
+//! Per-word confidence, as the contract has it: each word of the transcript
+//! with how sure the decoder was of it, and the other whole words it might
+//! have meant.
 //!
-//! A word's score is the probability of its least likely token, under the
-//! model's softmax as it decoded greedily. Tokens that are only punctuation
-//! or whitespace are left out, unless every token of the word is. The
-//! probabilities come from the decoder ([`crate::qwen3::model::score_logits`]),
-//! computed on the device: only a few numbers a token are read back.
+//! - **Confidence**, the model's own number, which nothing here converts:
+//!   the probability of the word's least likely token, under the model's
+//!   softmax as it decoded greedily. Tokens that are only punctuation or
+//!   whitespace are left out, unless every token of the word is. The
+//!   probabilities come from the decoder
+//!   ([`crate::qwen3::model::score_logits`]), computed on the device: only a
+//!   few numbers a token are read back.
+//! - **Alternatives**, at most three, and only for a word below
+//!   [`ALTERNATIVES_BELOW`]: the other likeliest tokens where the word's first
+//!   token was chosen, each kept only when the decoder showed it is a whole
+//!   word. Fed in place of the chosen token, at its position, the model's
+//!   next choice must start a new word, end the text, or only close the word
+//!   with punctuation ([`ends_word`]). A guess not shown whole may be the
+//!   start of a longer word, and the contract sends whole words only; a word
+//!   with none shown whole has no alternatives. [`Scored::checks`] says which
+//!   guesses are worth that one decoder step.
 //!
 //! The words must line up with the text the response carries, which is not
 //! the decoded text: [`crate::prompt::parse_answer`] trims it and, when the
@@ -18,8 +30,7 @@
 //! claim: its transcript goes without words.
 //!
 //! Taken from the Voxtral backend's port (`super-voice-voxtral`,
-//! `src/words.rs`), which builds words the same way; a crate both could share
-//! is the design's `super-voice-words` (D10).
+//! `src/words.rs`), which builds words the same way.
 
 use std::ops::Range;
 
@@ -27,55 +38,48 @@ use serde::Serialize;
 
 use crate::qwen3::model::TokenScore;
 
-/// What a request asks for, its `options.words`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WordsMode {
-    /// No words: the default, and what previews get.
-    #[default]
-    None,
-    /// Words with their scores.
-    Scores,
-    /// Words with their scores and the model's other guesses.
-    Alternatives,
-}
-
-impl WordsMode {
-    /// `options.words`; anything unknown asks for nothing, as an old backend
-    /// would treat it.
-    pub fn parse(value: Option<&str>) -> Self {
-        match value {
-            Some("scores") => Self::Scores,
-            Some("alternatives") => Self::Alternatives,
-            _ => Self::None,
-        }
-    }
+/// Whether a request's `options.words` asks for words: only `true` does.
+/// Anything else asks for none, as a backend that did not know the field
+/// would read it; it never fails the request.
+pub fn wanted(value: Option<&serde_json::Value>) -> bool {
+    matches!(value, Some(serde_json::Value::Bool(true)))
 }
 
 /// One word of a response.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Word {
+    /// The word as it appears in the transcript, punctuation attached.
     pub text: String,
-    pub score: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub alternatives: Option<Vec<Alternative>>,
-}
-
-/// Another guess for a word.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Alternative {
-    pub text: String,
-    pub score: f32,
+    /// From 0 to 1; higher is surer. The decoder's `f32` as the shortest
+    /// decimal that reads back as it, so that the JSON says `0.3`, not the
+    /// `0.30000001192092896` a widened `f32` would.
+    pub confidence: f64,
+    /// Other whole words the model might have meant, likeliest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
 }
 
 /// The most alternatives a word carries.
-const MAX_ALTERNATIVES: usize = 5;
+const MAX_ALTERNATIVES: usize = 3;
 
-/// Only a word scored below this gets alternatives, as the lab's
-/// `ALT_BELOW`: a sure word's other guesses are noise, and words.
-const ALTERNATIVES_BELOW: f32 = 0.9;
+/// Only a word below this gets alternatives: a sure word's other guesses are
+/// noise, and each costs a decoder step to check.
+pub const ALTERNATIVES_BELOW: f32 = 0.9;
 
-/// The least probability an alternative is given at: the lab's floor.
+/// The least probability an alternative is given at.
 const ALTERNATIVE_FLOOR: f32 = 0.02;
+
+/// One of the other likeliest tokens at a choice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guess {
+    pub id: u32,
+    /// Its text, as the tokenizer decodes it alone.
+    pub text: String,
+    /// Its probability.
+    pub prob: f32,
+    /// Whether the decoder showed it is a whole word (see [`ends_word`]).
+    pub complete: bool,
+}
 
 /// A decoded token, as words are built from it.
 #[derive(Clone, Debug)]
@@ -84,9 +88,11 @@ pub struct ScoredToken {
     pub prob: f32,
     /// Whether its text is only punctuation or whitespace.
     pub punctuation: bool,
-    /// The likeliest tokens at its position other than itself, as text, with
-    /// their probabilities, likeliest first.
-    pub alternatives: Vec<(String, f32)>,
+    /// Whether its text begins with whitespace.
+    pub spaced: bool,
+    /// The likeliest tokens at its position other than itself, likeliest
+    /// first.
+    pub alternatives: Vec<Guess>,
 }
 
 /// A text whose every character knows the tokens it came from.
@@ -96,6 +102,12 @@ pub struct Scored {
     /// One entry a character of `text`: the indices of its tokens.
     origins: Vec<Vec<usize>>,
     tokens: Vec<ScoredToken>,
+}
+
+/// A word of a [`Scored`] text: its characters' range, and its tokens.
+struct Span {
+    chars: Range<usize>,
+    tokens: Vec<usize>,
 }
 
 impl Scored {
@@ -151,11 +163,10 @@ impl Scored {
     }
 
     /// The words of the text, split at whitespace as the contract lines them
-    /// up, with their scores, and their alternatives when `alternatives`.
-    /// `None` when a word cannot be traced to a token.
-    pub fn words(&self, alternatives: bool) -> Option<Vec<Word>> {
+    /// up, each with the sorted indices of its tokens.
+    fn spans(&self) -> Vec<Span> {
         let chars: Vec<char> = self.text.chars().collect();
-        let mut words = Vec::new();
+        let mut spans = Vec::new();
         let mut i = 0;
         while i < chars.len() {
             if chars[i].is_whitespace() {
@@ -169,52 +180,157 @@ impl Scored {
             let mut tokens: Vec<usize> = self.origins[start..i].iter().flatten().copied().collect();
             tokens.sort_unstable();
             tokens.dedup();
-            let text: String = chars[start..i].iter().collect();
-            words.push(self.word(text, &tokens, alternatives)?);
+            spans.push(Span {
+                chars: start..i,
+                tokens,
+            });
         }
-        Some(words)
+        spans
     }
 
-    fn word(&self, text: String, tokens: &[usize], alternatives: bool) -> Option<Word> {
-        let all: Vec<&ScoredToken> = tokens.iter().filter_map(|&t| self.tokens.get(t)).collect();
-        if all.is_empty() {
-            return None;
-        }
-        let worded: Vec<&&ScoredToken> = all.iter().filter(|t| !t.punctuation).collect();
-        let score = if worded.is_empty() {
-            all.iter().map(|t| t.prob).fold(f32::INFINITY, f32::min)
-        } else {
-            worded.iter().map(|t| t.prob).fold(f32::INFINITY, f32::min)
-        };
-        let alternatives = (alternatives && score < ALTERNATIVES_BELOW).then(|| {
-            let first = worded.first().copied().copied().unwrap_or(all[0]);
-            let core = text.trim_matches(|c: char| !c.is_alphanumeric());
-            let mut seen: Vec<String> = Vec::new();
-            first
-                .alternatives
-                .iter()
-                .filter(|(_, prob)| *prob >= ALTERNATIVE_FLOOR)
-                .filter_map(|(guess, prob)| {
-                    let guess = guess.trim().trim_matches(|c: char| !c.is_alphanumeric());
-                    let lower = guess.to_lowercase();
-                    (!guess.is_empty() && lower != core.to_lowercase() && !seen.contains(&lower))
-                        .then(|| {
-                            seen.push(lower);
-                            Alternative {
-                                text: guess.to_string(),
-                                score: *prob,
-                            }
-                        })
+    /// The words of the text, split at whitespace as the contract lines them
+    /// up, with their confidence and the alternatives the decoder showed
+    /// whole. `None` when a word cannot be traced to a token.
+    pub fn words(&self) -> Option<Vec<Word>> {
+        let chars: Vec<char> = self.text.chars().collect();
+        self.spans()
+            .into_iter()
+            .map(|span| {
+                let text: String = chars[span.chars].iter().collect();
+                let (confidence, first) = self.score(&span.tokens)?;
+                let alternatives = if confidence < ALTERNATIVES_BELOW {
+                    candidates(&text, &self.tokens[first], true)
+                        .map(|(_, g)| bare(&g.text).to_string())
+                        .take(MAX_ALTERNATIVES)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Some(Word {
+                    text,
+                    confidence: shortest(confidence.clamp(0.0, 1.0)),
+                    alternatives,
                 })
-                .take(MAX_ALTERNATIVES)
-                .collect::<Vec<_>>()
-        });
-        Some(Word {
-            text,
-            score: score.clamp(0.0, 1.0),
-            alternatives: alternatives.filter(|a| !a.is_empty()),
-        })
+            })
+            .collect()
     }
+
+    /// The guesses worth the decoder's check that they are whole words, as
+    /// (token, guess) indices into this text's tokens and their
+    /// [`ScoredToken::alternatives`], with the guess's id: those
+    /// [`Self::words`] could send. They
+    /// are guesses at the first token of a word below
+    /// [`ALTERNATIVES_BELOW`], likely enough, holding a letter or a digit,
+    /// other than the word, and beginning a word as the chosen token does,
+    /// after whitespace or not. A sure word costs nothing.
+    pub fn checks(&self) -> Vec<(usize, usize, u32)> {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut checks: Vec<(usize, usize, u32)> = Vec::new();
+        for span in self.spans() {
+            let Some((confidence, first)) = self.score(&span.tokens) else {
+                continue;
+            };
+            if confidence >= ALTERNATIVES_BELOW || checks.iter().any(|&(t, _, _)| t == first) {
+                continue;
+            }
+            let text: String = chars[span.chars].iter().collect();
+            let token = &self.tokens[first];
+            checks.extend(
+                candidates(&text, token, false)
+                    .filter(|(_, g)| g.text.starts_with(char::is_whitespace) == token.spaced)
+                    .map(|(g, guess)| (first, g, guess.id)),
+            );
+        }
+        checks
+    }
+
+    /// Records what the decoder showed of guess `guess` at token `token`.
+    pub fn mark(&mut self, token: usize, guess: usize, complete: bool) {
+        if let Some(g) = self
+            .tokens
+            .get_mut(token)
+            .and_then(|t| t.alternatives.get_mut(guess))
+        {
+            g.complete = complete;
+        }
+    }
+
+    /// The confidence of a word of `tokens`, and the index of the first of
+    /// them that is not punctuation (or the first, when all are), where its
+    /// alternatives were guessed. `None` when it has no token.
+    fn score(&self, tokens: &[usize]) -> Option<(f32, usize)> {
+        let known: Vec<usize> = tokens
+            .iter()
+            .copied()
+            .filter(|&t| t < self.tokens.len())
+            .collect();
+        let worded: Vec<usize> = known
+            .iter()
+            .copied()
+            .filter(|&t| !self.tokens[t].punctuation)
+            .collect();
+        let counted = if worded.is_empty() { &known } else { &worded };
+        let first = *counted.first()?;
+        let least = counted
+            .iter()
+            .map(|&t| self.tokens[t].prob)
+            .fold(f32::INFINITY, f32::min);
+        Some((least, first))
+    }
+}
+
+/// `text` without the whitespace and punctuation around it.
+fn bare(text: &str) -> &str {
+    text.trim().trim_matches(|c: char| !c.is_alphanumeric())
+}
+
+/// The guesses at `first` that could stand for the word `text`, with their
+/// indices, likeliest first: likely enough, holding a letter or a digit,
+/// other than the word in any case, each spelled once, and when
+/// `only_complete`, shown whole by the decoder.
+fn candidates<'a>(
+    text: &str,
+    first: &'a ScoredToken,
+    only_complete: bool,
+) -> impl Iterator<Item = (usize, &'a Guess)> + use<'a> {
+    let core = bare(text).to_lowercase();
+    let mut seen: Vec<String> = Vec::new();
+    first.alternatives.iter().enumerate().filter(move |(_, g)| {
+        let guess = bare(&g.text);
+        let lower = guess.to_lowercase();
+        let keep = (g.complete || !only_complete)
+            && g.prob >= ALTERNATIVE_FLOOR
+            && guess.chars().any(char::is_alphanumeric)
+            && lower != core
+            && !seen.contains(&lower);
+        if keep {
+            seen.push(lower);
+        }
+        keep
+    })
+}
+
+/// Whether `next`, the model's choice after a guess as the tokenizer decodes
+/// it alone, shows the guess ended a word: empty (a special token, the end of
+/// the text among them), beginning with whitespace, or only punctuation that
+/// closes a word. A letter, a digit, an apostrophe or a hyphen would continue
+/// it, and bytes that are not a whole character (U+FFFD) may.
+#[must_use]
+pub fn ends_word(next: &str) -> bool {
+    next.is_empty()
+        || next.starts_with(char::is_whitespace)
+        || next.chars().all(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '"' | '”' | '»' | '…'
+                )
+        })
+}
+
+/// `x` as the `f64` of its shortest decimal form.
+fn shortest(x: f32) -> f64 {
+    x.to_string().parse().unwrap_or_else(|_| f64::from(x))
 }
 
 /// How many tokens before each one [`token_texts`] decodes with it: enough
@@ -292,8 +408,9 @@ pub fn is_punctuation(text: &str) -> bool {
     })
 }
 
-/// Builds each token's scores: its probability, whether it is punctuation,
-/// and its alternatives as text.
+/// Builds each token's scores: its probability, whether it is punctuation or
+/// begins with whitespace, and its alternatives with their text, none of them
+/// yet shown whole.
 pub fn scored_tokens(
     pieces: &[String],
     scores: &[TokenScore],
@@ -307,11 +424,19 @@ pub fn scored_tokens(
         .map(|((piece, score), &token)| ScoredToken {
             prob: score.prob,
             punctuation: is_punctuation(piece),
+            spaced: piece.starts_with(char::is_whitespace),
             alternatives: score
                 .top
                 .iter()
                 .filter(|(id, _)| *id != token)
-                .filter_map(|&(id, prob)| piece_of(id).map(|text| (text, prob)))
+                .filter_map(|&(id, prob)| {
+                    piece_of(id).map(|text| Guess {
+                        id,
+                        text,
+                        prob,
+                        complete: false,
+                    })
+                })
                 .collect(),
         })
         .collect()
@@ -325,8 +450,23 @@ mod tests {
         ScoredToken {
             prob,
             punctuation,
+            spaced: true,
             alternatives: Vec::new(),
         }
+    }
+
+    /// Guesses with their texts and probabilities, shown whole or not.
+    fn guesses(guesses: &[(&str, f32)], complete: bool) -> Vec<Guess> {
+        guesses
+            .iter()
+            .zip(100..)
+            .map(|(&(text, prob), id)| Guess {
+                id,
+                text: text.to_string(),
+                prob,
+                complete,
+            })
+            .collect()
     }
 
     fn scored(pieces: &[&str], probs: &[f32]) -> Scored {
@@ -342,26 +482,27 @@ mod tests {
     #[test]
     fn a_word_scores_its_least_likely_token_but_punctuation() {
         let s = scored(&[" Ship", " Ko", "koro", "."], &[0.99, 0.4, 0.8, 0.1]);
-        let words = s.words(false).unwrap();
+        let words = s.words().unwrap();
         let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(texts, ["Ship", "Kokoro."]);
-        assert!((words[0].score - 0.99).abs() < 1e-6);
+        // As the shortest decimals of the decoder's numbers.
+        assert_eq!(words[0].confidence, 0.99);
         // The full stop's 0.1 is left out.
-        assert!((words[1].score - 0.4).abs() < 1e-6);
+        assert_eq!(words[1].confidence, 0.4);
     }
 
     #[test]
     fn a_word_of_punctuation_alone_scores_its_own_tokens() {
         let s = scored(&[" Yes", " -", " no"], &[0.9, 0.3, 0.8]);
-        let words = s.words(false).unwrap();
+        let words = s.words().unwrap();
         assert_eq!(words[1].text, "-");
-        assert!((words[1].score - 0.3).abs() < 1e-6);
+        assert_eq!(words[1].confidence, 0.3);
     }
 
     #[test]
     fn the_words_line_up_with_the_text() {
         let s = scored(&[" a", "b", " c", ", ", "d"], &[0.9; 5]);
-        let words = s.words(false).unwrap();
+        let words = s.words().unwrap();
         assert!(
             words
                 .iter()
@@ -373,28 +514,126 @@ mod tests {
     #[test]
     fn alternatives_are_other_whole_guesses_at_the_first_token() {
         let mut tokens = vec![token(0.4, false), token(0.9, false), token(0.95, false)];
-        tokens[0].alternatives = vec![
-            (" cocoa".into(), 0.2),
-            (" Ko".into(), 0.1),
-            (" ko".into(), 0.05),
-            (",".into(), 0.03),
-            (" cacao".into(), 0.01),
-        ];
-        tokens[2].alternatives = vec![(" unsure".into(), 0.04)];
+        tokens[0].alternatives = guesses(
+            &[
+                (" cocoa", 0.2),
+                (" Ko", 0.1),
+                (" ko", 0.05),
+                (",", 0.03),
+                (" Corolla", 0.03),
+                (" corona", 0.025),
+                (" cacao", 0.01),
+            ],
+            true,
+        );
+        tokens[2].alternatives = guesses(&[(" unsure", 0.04)], true);
         let s = Scored::from_pieces(&[" Ko".into(), "koro".into(), " sure".into()], tokens);
-        let words = s.words(true).unwrap();
-        let alts: Vec<&str> = words[0]
-            .alternatives
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|a| a.text.as_str())
-            .collect();
-        // "Ko" differs from "Kokoro"; its lowercase repeat, the comma and the
-        // guess under the floor go.
-        assert_eq!(alts, ["cocoa", "Ko"]);
-        // A sure word gets none.
-        assert!(words[1].alternatives.is_none());
+        let words = s.words().unwrap();
+        // "Ko" differs from "Kokoro"; its lowercase repeat, the comma, the
+        // fourth and the guess under the floor go.
+        assert_eq!(words[0].alternatives, ["cocoa", "Ko", "Corolla"]);
+        // A sure word gets none, and sends none.
+        assert_eq!(words[1].alternatives, Vec::<String>::new());
+        assert_eq!(
+            serde_json::to_value(&words[1]).unwrap(),
+            serde_json::json!({ "text": "sure", "confidence": 0.95 })
+        );
+    }
+
+    /// A guess the decoder did not show to be a whole word may be the start
+    /// of a longer one, so it is never sent; with none shown whole, the word
+    /// has no alternatives.
+    #[test]
+    fn only_guesses_shown_whole_are_sent() {
+        let mut tokens = vec![token(0.3, false), token(0.9, false)];
+        tokens[0].alternatives = guesses(&[(" co", 0.2), (" Corolla", 0.15), (" car", 0.1)], false);
+        let pieces = [" Ko".to_string(), "koro".to_string()];
+        let mut s = Scored::from_pieces(&pieces, tokens.clone());
+        s.mark(0, 1, true);
+        assert_eq!(s.words().unwrap()[0].alternatives, ["Corolla"]);
+
+        let bare = Scored::from_pieces(&pieces, tokens);
+        let words = bare.words().unwrap();
+        assert_eq!(
+            serde_json::to_value(&words[0]).unwrap(),
+            serde_json::json!({ "text": "Kokoro", "confidence": 0.3 })
+        );
+    }
+
+    /// Only the likely guesses at the first token of an unsure word that
+    /// begin a word as the chosen token does are worth the decoder's check.
+    #[test]
+    fn checks_are_the_guesses_a_word_could_send() {
+        let mut tokens = vec![
+            token(0.99, false),
+            token(0.3, false),
+            token(0.9, false),
+            token(0.5, false),
+        ];
+        // A sure word: nothing to check.
+        tokens[0].alternatives = guesses(&[(" ship", 0.005), (" Sip", 0.003)], false);
+        tokens[1].alternatives = guesses(
+            &[
+                (" cocoa", 0.2),
+                ("co", 0.1),
+                (" Kokoro", 0.08),
+                (" -", 0.05),
+                (" corona", 0.01),
+                (" Corolla", 0.03),
+            ],
+            false,
+        );
+        // As the first word of an answer is, after `<asr_text>`: its token
+        // begins with no space, and so must a guess.
+        tokens[3].spaced = false;
+        tokens[3].alternatives = guesses(&[("Hello", 0.3), (" Hey", 0.1)], false);
+        let s = Scored::from_pieces(
+            &[" Ship".into(), " Ko".into(), "koro".into(), " Hi".into()],
+            tokens,
+        );
+        // The guesses' ids count from 100 (see `guesses`).
+        assert_eq!(s.checks(), [(1, 0, 100), (1, 5, 105), (3, 0, 100)]);
+    }
+
+    /// The model's next choice after a guess ends it as a word when it starts
+    /// a new word, ends the text, or only closes the word with punctuation.
+    #[test]
+    fn a_guess_ends_a_word_when_the_next_choice_does() {
+        for (next, ends) in [
+            (" the", true),
+            (".", true),
+            (",\"", true),
+            ("", true), // a special token: the end of the text
+            ("\n", true),
+            (" ", true),
+            ("nut", false), // "cocoanut"
+            ("'s", false),
+            ("-", false),        // "co-op"
+            ("\u{FFFD}", false), // half a character
+            (".com", false),
+            ("42", false),
+        ] {
+            assert_eq!(ends_word(next), ends, "{next:?}");
+        }
+    }
+
+    #[test]
+    fn words_are_asked_for_with_true() {
+        use serde_json::json;
+        assert!(wanted(Some(&json!(true))));
+        for no in [
+            json!(false),
+            json!("raw"),
+            json!("calibrated"),
+            json!("scores"),
+            json!("alternatives"),
+            json!(1),
+            json!(null),
+            json!({ "kind": "raw" }),
+        ] {
+            assert!(!wanted(Some(&no)), "{no}");
+        }
+        assert!(!wanted(None));
     }
 
     #[test]
@@ -417,17 +656,6 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_is_read_from_the_option() {
-        assert_eq!(WordsMode::parse(None), WordsMode::None);
-        assert_eq!(WordsMode::parse(Some("none")), WordsMode::None);
-        assert_eq!(WordsMode::parse(Some("scores")), WordsMode::Scores);
-        assert_eq!(
-            WordsMode::parse(Some("alternatives")),
-            WordsMode::Alternatives
-        );
-        assert_eq!(WordsMode::parse(Some("everything")), WordsMode::None);
-    }
-    #[test]
     fn a_slice_and_a_join_keep_each_characters_tokens() {
         let a = scored(
             &["language", " English", "<asr_text>", "Hi", " there"],
@@ -438,9 +666,9 @@ mod tests {
         let b = scored(&[" again", "."], &[0.6, 0.1]);
         let joined = Scored::concat(vec![a, b]);
         assert_eq!(joined.text, "Hi there again.");
-        let words = joined.words(false).unwrap();
-        let scores: Vec<f32> = words.iter().map(|w| w.score).collect();
-        assert_eq!(scores, [0.5, 0.7, 0.6]);
+        let words = joined.words().unwrap();
+        let confidences: Vec<f64> = words.iter().map(|w| w.confidence).collect();
+        assert_eq!(confidences, [0.5, 0.7, 0.6]);
     }
 
     #[test]

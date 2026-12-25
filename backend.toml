@@ -22,7 +22,9 @@
     version = "0.2.0"
     kind = "subprocess"
     entrypoint = "super-voice-backend-qwen-asr"
-    contract = "v4"
+    # v5: both models report how sure they are of each word. Super Voice 0.4.0
+    # is the first daemon to read it.
+    contract = "v5"
     # Super STT releases refuse any other product, and Super Voice reads this
     # one as its own.
     product = "super-stt"
@@ -135,6 +137,11 @@
 
 [[models]]
     name = "qwen3-asr-0.6b"
+    # Per-word confidence (`options.words`): the probability of each word's
+    # least likely token under the decoder's softmax, computed on the device
+    # as it decodes, with up to three other whole words the decoder might have
+    # meant.
+    reports_word_confidence = true
     # The user's dictation context, as `x-voice-prompt` and `x-voice-vocabulary`
     # headers. Qwen3-ASR reads both: they become the system turn of its prompt,
     # the slot its reference fills with `transcribe(context=...)`, the terms one
@@ -207,15 +214,14 @@
         { url = "https://huggingface.co/mradermacher/Qwen3-ASR-0.6B-i1-GGUF/resolve/8a4110b5c897a1c45fdc5b565e216e2b5ec04558/Qwen3-ASR-0.6B.i1-Q4_K_M.gguf", destination = "models/qwen3-asr-0.6b/Qwen3-ASR-0.6B.i1-Q4_K_M.gguf", sha256 = "83d460ccb335673a81baf66beb9e41d313ea062be442c17de0c10ee07610e0b6" },
         { url = "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/b98bf4381df3b400b929dcaff0dc83b6dafe221b/mmproj-Qwen3-ASR-0.6B-BF16.gguf", destination = "models/qwen3-asr-0.6b/mmproj-Qwen3-ASR-0.6B-BF16.gguf", sha256 = "64b9f36d7696ef6bab23c57350b96eaf076b0bfac10e1d431c160f5e0be66407" },
     ]
-    # Per-word confidence (`options.words`): each word scored by its least
-    # likely token under the decoder's softmax, computed on the device as it
-    # decodes, and its alternatives the likeliest other tokens where the word
-    # began. No calibration curve yet, so the daemon passes the raw scores on.
-    [models.word_confidence]
-        reports = "alternatives"
 
 [[models]]
     name = "qwen3-asr-1.7b"
+    # Per-word confidence (`options.words`): the probability of each word's
+    # least likely token under the decoder's softmax, computed on the device
+    # as it decodes, with up to three other whole words the decoder might have
+    # meant.
+    reports_word_confidence = true
     accepts_context = true
     multilingual = true
     primary_language = "en"
@@ -274,9 +280,3 @@
         { url = "https://huggingface.co/mradermacher/Qwen3-ASR-1.7B-i1-GGUF/resolve/09b568e69e0b2b709cc1417a8b0518438fe2d3c5/Qwen3-ASR-1.7B.i1-Q4_K_M.gguf", destination = "models/qwen3-asr-1.7b/Qwen3-ASR-1.7B.i1-Q4_K_M.gguf", sha256 = "0022bc515f9558cd59c8b0625e88c90dbaeeace0217490f0cb4aa43950888bc7" },
         { url = "https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/3b2c29585c2180452ccb14d3b6b58127f352400d/mmproj-Qwen3-ASR-1.7B-BF16.gguf", destination = "models/qwen3-asr-1.7b/mmproj-Qwen3-ASR-1.7B-BF16.gguf", sha256 = "bcce9cc8214aa8b853e379df109f9c809d65857e2f20e26603d600a89f0e0ec2" },
     ]
-    # Per-word confidence (`options.words`): each word scored by its least
-    # likely token under the decoder's softmax, computed on the device as it
-    # decodes, and its alternatives the likeliest other tokens where the word
-    # began. No calibration curve yet, so the daemon passes the raw scores on.
-    [models.word_confidence]
-        reports = "alternatives"

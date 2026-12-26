@@ -46,10 +46,9 @@ backend's environment; leave them unset for the defaults.
 | `QWEN_ASR_PREFILL` | `matmul` (default), `unpack` | How the prompt runs through the decoder's blocks. `matmul` multiplies by the blocks directly; `unpack` first unpacks each projection into a dense matrix, the method used before. |
 | `QWEN_ASR_MEMORY_REPORT` | set or not | Logs what the GPU memory pools hold, pool by pool, at a few points of a load and when a request makes them grow. |
 
-Word scores carry a `scorer` id that names the weights they came from:
-`gguf-q4km.token_min` from GGUF files (dense or not, they hold the file's
-Q4_K_M values), and from safetensors `q4km.token_min` for blocks made at load,
-or the compute type (for example `f16.token_min`) when every weight is dense.
+Each word's confidence is the decoder's own probability for its least likely
+token, sent as it is. Super Voice measures each model once, when it first
+loads it, and puts its numbers on one scale shared by every model.
 
 ## License
 
